@@ -283,6 +283,25 @@ resources:
 
 See [`examples/nodeclass/hugepages-gcenodeclass.yaml`](https://github.com/karpenter-gcp/karpenter-provider-gcp/blob/main/examples/nodeclass/hugepages-gcenodeclass.yaml) for a complete GCENodeClass and NodeOverlay, and [Manage HugePages](https://kubernetes.io/docs/tasks/manage-hugepages/scheduling-hugepages/) for how pods consume hugepages.
 
+## Kernel parameters (sysctls)
+
+Set `spec.linuxNodeConfig.sysctls` to apply Linux kernel parameters on every node that the GCENodeClass provisions. The node applies them at boot.
+
+```yaml
+linuxNodeConfig:
+  sysctls:
+    net.core.somaxconn: "32768"
+    vm.max_map_count: "262144"
+```
+
+Values are strings. A parameter that takes several numbers separates them with single spaces, such as `net.ipv4.tcp_rmem: "4096 87380 6291456"`.
+
+When `sysctls` is set, it replaces the sysctls of the GKE node pool that Karpenter uses as its bootstrap template. When it is omitted, nodes keep that node pool's sysctls. Changing `sysctls` drifts existing nodes, because the parameters are only applied at boot.
+
+The field mirrors the GKE node pool [`linuxNodeConfig.sysctls`](https://cloud.google.com/kubernetes-engine/docs/how-to/node-system-config#sysctl-options) setting. Karpenter does not check the names against the list GKE supports for your cluster version.
+
+See [`examples/nodeclass/sysctls-gcenodeclass.yaml`](https://github.com/karpenter-gcp/karpenter-provider-gcp/blob/main/examples/nodeclass/sysctls-gcenodeclass.yaml) for a complete GCENodeClass.
+
 ## Shielded VM
 
 Shielded VM provides verifiable integrity for your instances, protecting against boot-level and kernel-level malware. GCP organizations that enforce `constraints/compute.requireShieldedVm` require these settings on all instances. Without them, Karpenter-provisioned nodes fail with a `412 conditionNotMet` error.

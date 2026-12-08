@@ -187,6 +187,33 @@ func TestGCENodeClassCRDRejectsZeroHugepages(t *testing.T) {
 	}
 }
 
+func sysctlsSpec(name string) map[string]any {
+	return map[string]any{"linuxNodeConfig": map[string]any{"sysctls": map[string]any{name: "1"}}}
+}
+
+func TestGCENodeClassCRDSysctlNames(t *testing.T) {
+	for _, name := range []string{"net.core.somaxconn", "vm.max_map_count", "net.ipv4.conf.all.rp_filter"} {
+		requireAdmitted(t, sysctlsSpec(name))
+	}
+	// A name must not break out of its place in the comma-separated kube-env entry.
+	for _, name := range []string{"somaxconn", "net.core.somaxconn=1,vm.swappiness", "net.core.somaxconn\nFOO", "Net.Core", "net..core"} {
+		requireRejected(t, sysctlsSpec(name), "sysctl names must be dot-separated lowercase segments")
+	}
+}
+
+func TestGCENodeClassCRDSysctlValues(t *testing.T) {
+	value := specSchema(t).Properties["linuxNodeConfig"].Properties["sysctls"].AdditionalProperties.Schema
+	pattern := regexp.MustCompile(value.Pattern)
+
+	for _, ok := range []string{"32768", "4096 87380 6291456"} {
+		require.True(t, pattern.MatchString(ok), ok)
+	}
+	// A value must not break out of the kube-env entry either.
+	for _, bad := range []string{"", "1,vm.swappiness=0", "1\nFOO: bar", `"1"`, "1 ", "a: b", "1 #x"} {
+		require.False(t, pattern.MatchString(bad), bad)
+	}
+}
+
 func TestGCENodeClassCRDGPUSharingConfig(t *testing.T) {
 	sharing := specSchema(t).Properties["gpuSharingConfig"]
 	require.ElementsMatch(t, []string{"strategy", "maxSharedClientsPerGPU"}, sharing.Required)

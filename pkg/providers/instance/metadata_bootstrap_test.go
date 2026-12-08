@@ -208,6 +208,44 @@ func TestBuildInstance_DropsStaleSourceHugepagesMetadata(t *testing.T) {
 	require.NotContains(t, kubeEnvFrom(t, instance), "HUGEPAGE_1G")
 }
 
+func sysctlsKubeEnv(t *testing.T, sysctls map[string]v1alpha1.SysctlValue, sourceKubeEnv string) string {
+	t.Helper()
+	nodeClass := &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{LinuxNodeConfig: &v1alpha1.LinuxNodeConfig{Sysctls: sysctls}}}
+	sourceMetadata := computeMetadataValues(map[string]string{
+		metadata.KubeLabelsKey:    "max-pods-per-node=110,max-pods=110",
+		metadata.KubeEnvKey:       requiredSourceKubeEnv + sourceKubeEnv + "KUBELET_ARGS: --max-pods=110 --node-labels=max-pods-per-node=110,max-pods=110\n",
+		metadata.KubeletConfigKey: "nodeStatusUpdateFrequency: 10s\n",
+	})
+
+	instance, err := makeProvider().buildInstance(
+		context.Background(),
+		spotOrOnDemandNodeClaim(), nodeClass, makeNonGPUIT(), sourceMetadata,
+		makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
+		"us-central1-a", "karpenter-sysctls-test",
+		karpv1.CapacityTypeOnDemand, nil, 0, "pods",
+	)
+
+	require.NoError(t, err)
+	return kubeEnvFrom(t, instance)
+}
+
+func TestBuildInstance_SysctlsReplaceSourceSysctls(t *testing.T) {
+	kubeEnv := sysctlsKubeEnv(t, map[string]v1alpha1.SysctlValue{
+		"vm.max_map_count":   "262144",
+		"net.ipv4.tcp_rmem":  "4096 87380 6291456",
+		"net.core.somaxconn": "32768",
+	}, "SYSCTL_OVERRIDES: kernel.shmmni=8192\n")
+
+	require.Contains(t, kubeEnv, "SYSCTL_OVERRIDES: net.core.somaxconn=32768,net.ipv4.tcp_rmem=4096 87380 6291456,vm.max_map_count=262144\n")
+	require.NotContains(t, kubeEnv, "kernel.shmmni")
+}
+
+func TestBuildInstance_KeepsSourceSysctlsWithoutNodeClassSysctls(t *testing.T) {
+	kubeEnv := sysctlsKubeEnv(t, nil, "SYSCTL_OVERRIDES: net.core.somaxconn=32768\n")
+
+	require.Contains(t, kubeEnv, "SYSCTL_OVERRIDES: net.core.somaxconn=32768\n")
+}
+
 func swapNodeClass(swap *v1alpha1.SwapConfig) *v1alpha1.GCENodeClass {
 	return &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{
 		ImageFamily:     lo.ToPtr(v1alpha1.ImageFamilyContainerOptimizedOS),

@@ -669,6 +669,26 @@ spec:
                         when swapConfig is not enabled
                       rule: (has(self.enabled) && self.enabled) || (!has(self.bootDiskProfile)
                         && !has(self.encryptionConfig))
+                  sysctls:
+                    additionalProperties:
+                      description: |-
+                        SysctlValue is the value of a Linux kernel parameter: one token, or several
+                        separated by single spaces, such as "4096 87380 6291456".
+                      maxLength: 128
+                      pattern: ^[A-Za-z0-9_.-]+( [A-Za-z0-9_.-]+)*$
+                      type: string
+                    description: |-
+                      Sysctls are the Linux kernel parameters that the node applies at boot,
+                      for example net.core.somaxconn: "32768". When set, they replace the
+                      sysctls of the source node pool; when omitted, nodes keep them.
+                      Karpenter does not check the names against the list GKE supports.
+                      Mirrors GKE node pool linux_node_config.sysctls.
+                    maxProperties: 64
+                    type: object
+                    x-kubernetes-validations:
+                    - message: sysctl names must be dot-separated lowercase segments,
+                        such as net.core.somaxconn
+                      rule: self.all(k, k.matches('^[a-z0-9_-]+([.][a-z0-9_-]+)+$'))
                 type: object
               localSsdMode:
                 default: RawBlock

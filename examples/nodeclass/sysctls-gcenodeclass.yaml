@@ -1,0 +1,16 @@
+# Applies Linux kernel parameters on every node at boot. They replace the
+# sysctls of the GKE node pool that Karpenter uses as its bootstrap template.
+apiVersion: karpenter.k8s.gcp/v1alpha1
+kind: GCENodeClass
+metadata:
+  name: sysctls-example
+spec:
+  imageSelectorTerms:
+    - alias: ContainerOptimizedOS@latest
+  linuxNodeConfig:
+    sysctls:
+      net.core.somaxconn: "32768"
+      vm.max_map_count: "262144"
+  disks:
+    - sizeGiB: 60
+      boot: true
