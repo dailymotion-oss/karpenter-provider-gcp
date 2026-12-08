@@ -407,6 +407,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `hugepages` _[HugepagesConfig](#hugepagesconfig)_ | Hugepages configures the static hugepages that the node allocates at boot.<br />Mirrors GKE node pool linux_node_config.hugepages_config. |  | Optional: \{\} <br /> |
 | `swapConfig` _[SwapConfig](#swapconfig)_ | SwapConfig configures the swap file that the node creates at boot, before<br />the kubelet starts. Mirrors GKE node pool linux_node_config.swap_config. |  | Optional: \{\} <br /> |
+| `sysctls` _object (keys:string, values:[SysctlValue](#sysctlvalue))_ | Sysctls are the Linux kernel parameters that the node applies at boot,<br />for example net.core.somaxconn: "32768". When set, they replace the<br />sysctls of the source node pool; when omitted, nodes keep them.<br />Karpenter does not check the names against the list GKE supports.<br />Mirrors GKE node pool linux_node_config.sysctls. |  | MaxProperties: 64 <br />Optional: \{\} <br /> |
 
 
 #### LocalSSDMode
@@ -597,6 +598,22 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `disabled` _boolean_ | Disabled turns off the encryption of the swap file. |  | Optional: \{\} <br /> |
+
+
+#### SysctlValue
+
+_Underlying type:_ _string_
+
+SysctlValue is the value of a Linux kernel parameter: one token, or several
+separated by single spaces, such as "4096 87380 6291456".
+
+_Validation:_
+- MaxLength: 128
+- Pattern: `^[A-Za-z0-9_.-]+( [A-Za-z0-9_.-]+)*$`
+
+_Appears in:_
+- [LinuxNodeConfig](#linuxnodeconfig)
+
 
 
 #### VirtualNIC

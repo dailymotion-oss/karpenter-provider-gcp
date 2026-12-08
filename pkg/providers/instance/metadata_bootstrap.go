@@ -21,6 +21,7 @@ import (
 	"maps"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -83,6 +84,20 @@ func patchSecondaryBootDisksKubeEnv(target *metadata.InstanceMetadata, nodeClass
 	} else {
 		target.UnsetKubeEnvEntry("SECONDARY_BOOT_DISKS")
 	}
+}
+
+// patchSysctlsKubeEnv writes the node class sysctls the way GKE writes a node
+// pool's linuxNodeConfig.sysctls. Without any, the source pool's entry stays.
+func patchSysctlsKubeEnv(target *metadata.InstanceMetadata, nodeClass *v1alpha1.GCENodeClass) {
+	if nodeClass.Spec.LinuxNodeConfig == nil || len(nodeClass.Spec.LinuxNodeConfig.Sysctls) == 0 {
+		return
+	}
+	sysctls := nodeClass.Spec.LinuxNodeConfig.Sysctls
+	overrides := make([]string, 0, len(sysctls))
+	for _, name := range slices.Sorted(maps.Keys(sysctls)) {
+		overrides = append(overrides, name+"="+string(sysctls[name]))
+	}
+	target.SetKubeEnvEntry("SYSCTL_OVERRIDES", strings.Join(overrides, ","))
 }
 
 func patchHugepagesKubeEnv(target *metadata.InstanceMetadata, nodeClass *v1alpha1.GCENodeClass) {
