@@ -285,7 +285,7 @@ See [`examples/nodeclass/hugepages-gcenodeclass.yaml`](https://github.com/karpen
 
 ## Kernel parameters (sysctls)
 
-Set `spec.linuxNodeConfig.sysctls` to apply Linux kernel parameters on every node that the GCENodeClass provisions. The node applies them at boot.
+Set `spec.linuxNodeConfig.sysctls` to apply Linux kernel parameters on every node that the GCENodeClass provisions. The node applies them at boot. Karpenter passes them to the GKE node boot the way a node pool does. If the bootstrap template has no place for them, the launch fails instead of creating a node with default values.
 
 ```yaml
 linuxNodeConfig:
