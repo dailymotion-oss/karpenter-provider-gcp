@@ -221,8 +221,15 @@ func TestBuildInstance_DropsStaleSourceHugepagesMetadata(t *testing.T) {
 	require.NotContains(t, kubeEnvFrom(t, instance), "HUGEPAGE_1G")
 }
 
-func sysctlsKubeEnv(t *testing.T, sysctls map[string]v1alpha1.SysctlValue, sourceKubeEnv string) string {
-	t.Helper()
+// sourceInstallables is a RENDERED_INSTALLABLES kube-env entry shaped like the
+// one GKE writes: a single-quoted YAML string holding JSON, folded over lines
+// at spaces, here inside the sysctl value and inside another argument.
+const sourceInstallables = `RENDERED_INSTALLABLES: '{"gke-containerd-config":{"gke-containerd-config":{"kind":"container","run":{"ctrArgs":["--env=NOTE=it''s
+  fine","--net-host"]}}},"gke-node-internal-config":{"gke-node-internal-config":{"kind":"container","version":"v1.36.4-gke.0","run":{"ctrArgs":["--mount=type=bind,src=/,dst=/host","--env=EXTRA_POD_SYSCTL={\"net.ipv6.conf.all.disable_ipv6\":\"1\"}","--env=MACHINE_TYPE=n2d-standard-8","--env=NODE_CONFIG_SYSCTL={\"net.ipv4.tcp_rmem\":\"4096
+  87380 6291456\"}","--privileged"]}}}}'
+`
+
+func sysctlsInstance(sysctls map[string]v1alpha1.SysctlValue, sourceKubeEnv string) (*compute.Instance, error) {
 	nodeClass := &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{LinuxNodeConfig: &v1alpha1.LinuxNodeConfig{Sysctls: sysctls}}}
 	sourceMetadata := computeMetadataValues(map[string]string{
 		metadata.KubeLabelsKey:    "max-pods-per-node=110,max-pods=110",
@@ -230,33 +237,91 @@ func sysctlsKubeEnv(t *testing.T, sysctls map[string]v1alpha1.SysctlValue, sourc
 		metadata.KubeletConfigKey: "nodeStatusUpdateFrequency: 10s\n",
 	})
 
-	instance, err := makeProvider().buildInstance(
+	return makeProvider().buildInstance(
 		context.Background(),
 		spotOrOnDemandNodeClaim(), nodeClass, makeNonGPUIT(), sourceMetadata,
 		makeCluster("projects/p/global/networks/my-vpc", "regions/us-central1/subnetworks/my-subnet", "pods", false),
 		"us-central1-a", "karpenter-sysctls-test",
 		karpv1.CapacityTypeOnDemand, nil, 0, "pods", testLaunchImage(nodeClass),
 	)
+}
 
-	require.NoError(t, err)
-	return kubeEnvFrom(t, instance)
+// installableArgs reads kube-env the way the node does: as YAML, with
+// RENDERED_INSTALLABLES holding JSON.
+func installableArgs(t *testing.T, kubeEnv, component string) []string {
+	t.Helper()
+	var env map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(kubeEnv), &env))
+	var installables map[string]map[string]struct {
+		Run struct {
+			CtrArgs []string `json:"ctrArgs"`
+		} `json:"run"`
+	}
+	switch rendered := env["RENDERED_INSTALLABLES"].(type) {
+	case string:
+		require.NoError(t, json.Unmarshal([]byte(rendered), &installables))
+	default:
+		encoded, err := json.Marshal(rendered)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(encoded, &installables))
+	}
+	return installables[component][component].Run.CtrArgs
 }
 
 func TestBuildInstance_SysctlsReplaceSourceSysctls(t *testing.T) {
-	kubeEnv := sysctlsKubeEnv(t, map[string]v1alpha1.SysctlValue{
+	instance, err := sysctlsInstance(map[string]v1alpha1.SysctlValue{
 		"vm.max_map_count":   "262144",
 		"net.ipv4.tcp_rmem":  "4096 87380 6291456",
 		"net.core.somaxconn": "32768",
-	}, "SYSCTL_OVERRIDES: kernel.shmmni=8192\n")
+	}, "SYSCTL_OVERRIDES: kernel.shmmni=8192\n"+sourceInstallables)
+	require.NoError(t, err)
+	kubeEnv := kubeEnvFrom(t, instance)
 
+	// The node boot applies this argument. The other arguments and components are untouched,
+	// except MACHINE_TYPE, which patchMachineSizedInstallableArgs sets to the launched type.
+	require.Equal(t, []string{
+		"--mount=type=bind,src=/,dst=/host",
+		`--env=EXTRA_POD_SYSCTL={"net.ipv6.conf.all.disable_ipv6":"1"}`,
+		"--env=MACHINE_TYPE=n2-standard-4",
+		`--env=NODE_CONFIG_SYSCTL={"net.core.somaxconn":"32768","net.ipv4.tcp_rmem":"4096 87380 6291456","vm.max_map_count":"262144"}`,
+		"--privileged",
+	}, installableArgs(t, kubeEnv, "gke-node-internal-config"))
+	require.Equal(t, []string{"--env=NOTE=it's fine", "--net-host"}, installableArgs(t, kubeEnv, "gke-containerd-config"))
 	require.Contains(t, kubeEnv, "SYSCTL_OVERRIDES: net.core.somaxconn=32768,net.ipv4.tcp_rmem=4096 87380 6291456,vm.max_map_count=262144\n")
 	require.NotContains(t, kubeEnv, "kernel.shmmni")
 }
 
+func TestBuildInstance_SysctlsInUnquotedInstallables(t *testing.T) {
+	instance, err := sysctlsInstance(map[string]v1alpha1.SysctlValue{"vm.max_map_count": "262144"},
+		`RENDERED_INSTALLABLES: {"gke-node-internal-config":{"gke-node-internal-config":{"run":{"ctrArgs":["--env=NODE_CONFIG_SYSCTL={}","--privileged"]}}}}`+"\n")
+	require.NoError(t, err)
+
+	require.Equal(t, []string{`--env=NODE_CONFIG_SYSCTL={"vm.max_map_count":"262144"}`, "--privileged"},
+		installableArgs(t, kubeEnvFrom(t, instance), "gke-node-internal-config"))
+}
+
 func TestBuildInstance_KeepsSourceSysctlsWithoutNodeClassSysctls(t *testing.T) {
-	kubeEnv := sysctlsKubeEnv(t, nil, "SYSCTL_OVERRIDES: net.core.somaxconn=32768\n")
+	instance, err := sysctlsInstance(nil, "SYSCTL_OVERRIDES: net.core.somaxconn=32768\n"+sourceInstallables)
+	require.NoError(t, err)
+	kubeEnv := kubeEnvFrom(t, instance)
 
 	require.Contains(t, kubeEnv, "SYSCTL_OVERRIDES: net.core.somaxconn=32768\n")
+	require.Contains(t, installableArgs(t, kubeEnv, "gke-node-internal-config"),
+		`--env=NODE_CONFIG_SYSCTL={"net.ipv4.tcp_rmem":"4096 87380 6291456"}`, "the source sysctls must stay")
+}
+
+// A node that would boot with default kernel parameters must not be launched
+// for a class that asks for others.
+func TestBuildInstance_SysctlsFailWithoutBootstrapArgument(t *testing.T) {
+	for name, sourceKubeEnv := range map[string]string{
+		"no installables": "",
+		"no argument":     `RENDERED_INSTALLABLES: '{"gke-node-internal-config":{"gke-node-internal-config":{"run":{"ctrArgs":["--privileged"]}}}}'` + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := sysctlsInstance(map[string]v1alpha1.SysctlValue{"vm.max_map_count": "262144"}, sourceKubeEnv)
+			require.ErrorContains(t, err, "applying linuxNodeConfig.sysctls")
+		})
+	}
 }
 
 func swapNodeClass(swap *v1alpha1.SwapConfig) *v1alpha1.GCENodeClass {

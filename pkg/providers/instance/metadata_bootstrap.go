@@ -17,6 +17,8 @@ limitations under the License.
 package instance
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -25,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubeletconfig "k8s.io/kubelet/config/v1beta1"
@@ -86,18 +89,81 @@ func patchSecondaryBootDisksKubeEnv(target *metadata.InstanceMetadata, nodeClass
 	}
 }
 
+// nodeConfigSysctlArg matches, inside the JSON text of RENDERED_INSTALLABLES,
+// the whole string literal of the gke-node-internal-config argument that
+// carries the node pool's sysctls.
+var nodeConfigSysctlArg = regexp.MustCompile(`"--env=NODE_CONFIG_SYSCTL=(?:[^"\\]|\\.)*"`)
+
 // patchSysctlsKubeEnv writes the node class sysctls the way GKE writes a node
-// pool's linuxNodeConfig.sysctls. Without any, the source pool's entry stays.
-func patchSysctlsKubeEnv(target *metadata.InstanceMetadata, nodeClass *v1alpha1.GCENodeClass) {
+// pool's linuxNodeConfig.sysctls. Without any, the source pool's values stay.
+//
+// GKE renders them twice: SYSCTL_OVERRIDES, and the NODE_CONFIG_SYSCTL
+// argument of the gke-node-internal-config installable, a JSON map inside
+// RENDERED_INSTALLABLES. The node boot applies the second one; a node with
+// only SYSCTL_OVERRIDES keeps the kernel defaults. A source template without
+// that argument cannot apply sysctls, so the launch fails instead of silently
+// creating a node with default values.
+func patchSysctlsKubeEnv(target *metadata.InstanceMetadata, nodeClass *v1alpha1.GCENodeClass) error {
 	if nodeClass.Spec.LinuxNodeConfig == nil || len(nodeClass.Spec.LinuxNodeConfig.Sysctls) == 0 {
-		return
+		return nil
 	}
 	sysctls := nodeClass.Spec.LinuxNodeConfig.Sysctls
 	overrides := make([]string, 0, len(sysctls))
 	for _, name := range slices.Sorted(maps.Keys(sysctls)) {
 		overrides = append(overrides, name+"="+string(sysctls[name]))
 	}
+
+	rendered, ok := target.GetKubeEnvEntry("RENDERED_INSTALLABLES")
+	if !ok {
+		return fmt.Errorf("applying linuxNodeConfig.sysctls: source node pool kube-env has no RENDERED_INSTALLABLES")
+	}
+	patched, err := setNodeConfigSysctl(rendered, sysctls)
+	if err != nil {
+		return fmt.Errorf("applying linuxNodeConfig.sysctls: %w", err)
+	}
+	target.SetKubeEnvEntry("RENDERED_INSTALLABLES", patched)
 	target.SetKubeEnvEntry("SYSCTL_OVERRIDES", strings.Join(overrides, ","))
+	return nil
+}
+
+// setNodeConfigSysctl replaces the NODE_CONFIG_SYSCTL argument in a raw
+// RENDERED_INSTALLABLES kube-env value and leaves the rest of its JSON as is.
+// GKE writes the value as a quoted YAML string folded over several lines;
+// that form is returned as a single-quoted string on one line.
+func setNodeConfigSysctl(raw string, sysctls map[string]v1alpha1.SysctlValue) (string, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	// Map keys are marshalled in sorted order.
+	if err := encoder.Encode(sysctls); err != nil {
+		return "", err
+	}
+	arg := "--env=NODE_CONFIG_SYSCTL=" + strings.TrimSpace(buf.String())
+	buf.Reset()
+	if err := encoder.Encode(arg); err != nil {
+		return "", err
+	}
+	literal := strings.TrimSpace(buf.String())
+
+	var entry struct {
+		Value any `yaml:"value"`
+	}
+	if err := yaml.Unmarshal([]byte("value: "+raw), &entry); err != nil {
+		return "", fmt.Errorf("parsing RENDERED_INSTALLABLES: %w", err)
+	}
+	text, quoted := entry.Value.(string)
+	if !quoted {
+		// Unquoted JSON, which YAML reads as a mapping: the raw value is the JSON text.
+		text = raw
+	}
+	if len(nodeConfigSysctlArg.FindAllStringIndex(text, -1)) != 1 {
+		return "", fmt.Errorf("source node pool bootstrap does not have exactly one NODE_CONFIG_SYSCTL argument")
+	}
+	text = nodeConfigSysctlArg.ReplaceAllLiteralString(text, literal)
+	if !quoted {
+		return text, nil
+	}
+	return "'" + strings.ReplaceAll(text, "'", "''") + "'", nil
 }
 
 func patchHugepagesKubeEnv(target *metadata.InstanceMetadata, nodeClass *v1alpha1.GCENodeClass) {
