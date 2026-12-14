@@ -28,6 +28,7 @@ import (
 	"github.com/awslabs/operatorpkg/reconciler"
 	"github.com/awslabs/operatorpkg/singleton"
 	certv1 "k8s.io/api/certificates/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes"
@@ -132,6 +133,22 @@ func (c *Controller) recordEnrollment(ctx context.Context, nodeClaim *karpv1.Nod
 	if _, ok := nodeClaim.Annotations[v1alpha1.AnnotationKubeletEnrolledAt]; ok {
 		return
 	}
+	recorded, err := c.patchEnrollment(ctx, nodeClaim)
+	switch {
+	case err != nil:
+		log.FromContext(ctx).Error(err, "failed to record kubelet enrollment on NodeClaim", "nodeClaim", nodeClaim.Name)
+	case recorded:
+		log.FromContext(ctx).Info("recorded kubelet enrollment", "nodeClaim", nodeClaim.Name)
+	default:
+		log.FromContext(ctx).V(1).Info("NodeClaim changed while recording kubelet enrollment, retrying on the next pass", "nodeClaim", nodeClaim.Name)
+	}
+}
+
+// patchEnrollment reports whether it wrote the annotation. A conflict is not an
+// error: the NodeClaim read from the cache is stale, most often because this
+// controller just wrote the annotation, and recordMissedEnrollments retries on
+// the next pass with a fresh copy.
+func (c *Controller) patchEnrollment(ctx context.Context, nodeClaim *karpv1.NodeClaim) (bool, error) {
 	stored := nodeClaim.DeepCopy()
 	updated := nodeClaim.DeepCopy()
 	if updated.Annotations == nil {
@@ -139,10 +156,12 @@ func (c *Controller) recordEnrollment(ctx context.Context, nodeClaim *karpv1.Nod
 	}
 	updated.Annotations[v1alpha1.AnnotationKubeletEnrolledAt] = c.now().UTC().Format(time.RFC3339)
 	if err := c.client.Patch(ctx, updated, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
-		log.FromContext(ctx).Error(err, "failed to record kubelet enrollment on NodeClaim", "nodeClaim", nodeClaim.Name)
-		return
+		if apierrors.IsConflict(err) {
+			return false, nil
+		}
+		return false, err
 	}
-	log.FromContext(ctx).Info("recorded kubelet enrollment", "nodeClaim", nodeClaim.Name)
+	return true, nil
 }
 
 // recordMissedEnrollments records enrollment for NodeClaims whose bootstrap CSR this
