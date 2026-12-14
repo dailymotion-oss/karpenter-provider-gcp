@@ -274,7 +274,7 @@ type AdditionalNetworkInterface struct {
 // +kubebuilder:validation:XValidation:message="channel and version cannot both be set",rule="!(has(self.channel) && has(self.version))"
 // +kubebuilder:validation:XValidation:message="channel is only supported for family ContainerOptimizedOS",rule="!has(self.channel) || self.family == 'ContainerOptimizedOS'"
 // +kubebuilder:validation:XValidation:message="exactly one of alias, id, or family must be set",rule="(has(self.alias) ? 1 : 0) + (has(self.id) ? 1 : 0) + (has(self.family) ? 1 : 0) == 1"
-// +kubebuilder:validation:XValidation:message="ContainerOptimizedOS version must be 'latest' or 'milestone.build.build.build' (e.g. '125.19216.104.126')",rule="!has(self.version) || !has(self.family) || self.family != 'ContainerOptimizedOS' || self.version == 'latest' || self.version.matches('^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$')"
+// +kubebuilder:validation:XValidation:message="ContainerOptimizedOS version must be 'latest', a GKE version (e.g. '1.34.6-gke.1068000') or 'milestone.build.build.build' (e.g. '125.19216.104.126')",rule="!has(self.version) || !has(self.family) || self.family != 'ContainerOptimizedOS' || self.version == 'latest' || self.version.matches('^([0-9]+[.][0-9]+[.][0-9]+[.][0-9]+|[0-9]+[.][0-9]+[.][0-9]+-gke[.][0-9]+)$')"
 // +kubebuilder:validation:XValidation:message="Ubuntu2404 version must be 'latest' or 'vYYYYMMDD' with an optional release letter (e.g. 'v20260416', 'v20251218a')",rule="!has(self.version) || !has(self.family) || self.family != 'Ubuntu2404' || self.version == 'latest' || self.version.matches('^v[0-9]{8}[a-z]?$')"
 // +kubebuilder:validation:XValidation:message="Ubuntu2204 version must be 'latest' or 'vYYYYMMDD' with an optional release letter (e.g. 'v20260416', 'v20251218a')",rule="!has(self.version) || !has(self.family) || self.family != 'Ubuntu2204' || self.version == 'latest' || self.version.matches('^v[0-9]{8}[a-z]?$')"
 // +kubebuilder:validation:XValidation:message="Ubuntu version must be 'latest' or 'vYYYYMMDD' with an optional release letter (e.g. 'v20260416', 'v20251218a')",rule="!has(self.version) || !has(self.family) || self.family != 'Ubuntu' || self.version == 'latest' || self.version.matches('^v[0-9]{8}[a-z]?$')"
@@ -320,7 +320,11 @@ type ImageSelectorTerm struct {
 	// +optional
 	Channel string `json:"channel,omitempty"`
 	// Version pins the image to a specific version or "latest".
-	// For ContainerOptimizedOS: "latest" or "milestone.build.build.build" (e.g. "125.19216.104.126").
+	// For ContainerOptimizedOS: "latest", a GKE version (e.g. "1.34.6-gke.1068000") or
+	// "milestone.build.build.build" (e.g. "125.19216.104.126"). A GKE version selects the images
+	// GKE published for that exact build, like the version of a GKE node pool: it stays put when
+	// the control plane is upgraded and must not be newer than the control plane. A milestone
+	// only resolves for the control plane's own GKE build.
 	// For Ubuntu (and the deprecated Ubuntu2404/Ubuntu2204): "latest" or "vYYYYMMDD" with an optional release letter (e.g. "v20260416", "v20251218a").
 	// +kubebuilder:validation:MaxLength=32
 	// +optional

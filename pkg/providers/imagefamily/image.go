@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -221,11 +222,38 @@ func (p *DefaultProvider) resolveFamilyTerm(ctx context.Context, term v1alpha1.I
 	return p.ensureImagesAvailable(ctx, term.Family, version, ims)
 }
 
+// checkPinNotAheadOfControlPlane refuses a GKE version pin newer than the control plane. GKE does
+// not let nodes run ahead of the control plane and Kubernetes does not support a kubelet newer
+// than the API server. Pins that are not GKE versions ("latest", OS builds) are left alone.
+func (p *DefaultProvider) checkPinNotAheadOfControlPlane(ctx context.Context, pin string) error {
+	pinned, ok := gkeVersionNumbers(pin)
+	if !ok {
+		return nil
+	}
+	clusterVersion, err := p.versionProvider.Get(ctx)
+	if err != nil {
+		return fmt.Errorf("getting cluster version for GKE version pin: %w", err)
+	}
+	controlPlane, ok := gkeVersionNumbers(clusterVersion)
+	if !ok {
+		return nil
+	}
+	if slices.Compare(pinned[:], controlPlane[:]) > 0 {
+		return &imageResolutionError{msg: fmt.Sprintf(
+			"GKE version pin %q is newer than the control plane (%s); nodes cannot run ahead of the control plane",
+			pin, clusterVersion)}
+	}
+	return nil
+}
+
 // resolveVersion returns the version string to pass to the image family provider.
 // For channel terms it fetches serverConfig and resolves the build version;
 // for version terms it returns the version string directly.
 func (p *DefaultProvider) resolveVersion(ctx context.Context, term v1alpha1.ImageSelectorTerm) (string, error) {
 	if term.Version != "" {
+		if err := p.checkPinNotAheadOfControlPlane(ctx, term.Version); err != nil {
+			return "", err
+		}
 		return term.Version, nil
 	}
 

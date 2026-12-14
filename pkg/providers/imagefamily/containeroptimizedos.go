@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"google.golang.org/api/compute/v1"
@@ -75,7 +76,7 @@ func (c *ContainerOptimizedOS) ResolveImages(ctx context.Context, version string
 	}
 
 	if k8sKey, build, ok := ParseGKEVersion(version); ok {
-		// Channel-based resolution: use exact-build filter; no fallback on miss.
+		// A GKE version, from a channel or a version pin: use exact-build filter; no fallback on miss.
 		sourceImage, err := c.resolveExactBuildCOSImage(ctx, k8sKey, build)
 		if err != nil {
 			return nil, err
@@ -109,6 +110,26 @@ func ParseGKEVersion(v string) (k8sKey, build string, ok bool) {
 	}
 	base := strings.TrimPrefix(parts[0], "v")
 	return strings.ReplaceAll(base, ".", ""), parts[1], true
+}
+
+var gkeVersionRe = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)-gke\.(\d+)$`)
+
+// gkeVersionNumbers returns the major, minor, patch and GKE build numbers of a GKE version such
+// as "1.34.6-gke.1068000", in comparison order.
+func gkeVersionNumbers(v string) ([4]int, bool) {
+	var numbers [4]int
+	parts := gkeVersionRe.FindStringSubmatch(v)
+	if parts == nil {
+		return numbers, false
+	}
+	for i := range numbers {
+		n, err := strconv.Atoi(parts[i+1])
+		if err != nil {
+			return numbers, false
+		}
+		numbers[i] = n
+	}
+	return numbers, true
 }
 
 // Exact builds never fall back to another build when publication is incomplete.

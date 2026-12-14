@@ -386,3 +386,52 @@ func TestDispatch_ChannelCluster_UnspecifiedCluster_ReturnsError(t *testing.T) {
 }
 
 func (*stubGKEProvider) InvalidateClusterConfig() {}
+
+// A GKE version pin holds nodes on one build, like the version of a GKE node pool. It has to keep
+// resolving once the control plane is upgraded past it, and must not put nodes ahead of it.
+func TestDispatch_FamilyVersionGKEPin(t *testing.T) {
+	images := []*compute.Image{
+		{Name: "gke-1365-gke1982000-cos-129-19506-578-9-c-pre", CreationTimestamp: "2026-11-01T00:00:00Z", Status: "READY"},
+		{Name: "gke-1365-gke1982000-cos-arm64-129-19506-578-9-c-pre", Status: "READY"},
+		{Name: "gke-1366-gke1146000-cos-129-19506-625-25-c-pre", CreationTimestamp: "2026-12-01T00:00:00Z", Status: "READY"},
+		{Name: "gke-1366-gke1146000-cos-arm64-129-19506-625-25-c-pre", Status: "READY"},
+	}
+	pin := func(version string) *v1alpha1.GCENodeClass {
+		return &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{
+			ImageSelectorTerms: []v1alpha1.ImageSelectorTerm{{Family: v1alpha1.ImageFamilyContainerOptimizedOS, Version: version}},
+		}}
+	}
+
+	for name, tc := range map[string]struct {
+		controlPlane string
+		version      string
+		wantRelease  string
+		wantErr      string
+	}{
+		"same build as the control plane": {controlPlane: "v1.36.5-gke.1982000", version: "1.36.5-gke.1982000", wantRelease: "1.36.5-gke.1982000"},
+		"control plane upgraded past it":  {controlPlane: "v1.36.6-gke.1146000", version: "1.36.5-gke.1982000", wantRelease: "1.36.5-gke.1982000"},
+		"newer patch than control plane":  {controlPlane: "v1.36.5-gke.1982000", version: "1.36.6-gke.1146000", wantErr: "newer than the control plane"},
+		"newer build than control plane":  {controlPlane: "v1.36.5-gke.1981000", version: "1.36.5-gke.1982000", wantErr: "newer than the control plane"},
+		"build compared as a number":      {controlPlane: "v1.36.5-gke.10000000", version: "1.36.5-gke.1982000", wantRelease: "1.36.5-gke.1982000"},
+		"build without a published image": {controlPlane: "v1.36.6-gke.1146000", version: "1.36.5-gke.1000000", wantErr: "no usable COS image is published for GKE build gke1000000"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := cosImageServer(t, images)
+			defer srv.Close()
+			p := NewDefaultProvider(buildComputeService(t, srv), &fakeVersionProvider{version: tc.controlPlane}, &stubGKEProvider{})
+
+			imgs, err := p.List(context.Background(), pin(tc.version))
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, imgs, 2)
+			for _, img := range imgs {
+				require.Contains(t, img.SourceImage, "gke-1365-gke1982000-")
+				require.Equal(t, tc.wantRelease, img.KubernetesVersion)
+			}
+		})
+	}
+}

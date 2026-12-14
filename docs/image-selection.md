@@ -62,6 +62,11 @@ Channel selection is only supported for Container-Optimized OS. Ubuntu images do
 Pin to a specific image version when you need deterministic builds:
 
 ```yaml
+# Container-Optimized OS pinned to a GKE version, like a GKE node pool
+imageSelectorTerms:
+  - family: ContainerOptimizedOS
+    version: "1.34.6-gke.1068000"
+
 # Container-Optimized OS pinned to a specific COS milestone
 imageSelectorTerms:
   - family: ContainerOptimizedOS
@@ -73,6 +78,11 @@ imageSelectorTerms:
     osVersion: "24.04"
     version: "v20260416"
 ```
+
+The two Container-Optimized OS forms behave differently when the control plane is upgraded:
+
+- A **GKE version** selects the images GKE published for that exact build, for every architecture and variant. Nodes stay on it, kubelet included, until you change the pin, the same way a GKE node pool with automatic upgrades off stays on its version. A pin newer than the control plane is refused, because nodes cannot run ahead of the control plane.
+- A **COS milestone** only names the OS build. Karpenter combines it with the control plane's GKE build, so it resolves for one control plane build only: after a control plane upgrade the GCENodeClass is not ready until the pin is updated.
 
 Use `version: latest` to select the newest image for the cluster's Kubernetes version without channel awareness:
 
@@ -154,7 +164,8 @@ The format is `NN.04` or `default`; a release Karpenter does not know yet fails 
 
 | Family                   | `version: latest`                                    | Version pin format                    | Example                   |
 |--------------------------|------------------------------------------------------|---------------------------------------|---------------------------|
-| `ContainerOptimizedOS`   | Newest usable COS image per variant                  | `milestone.build.build.build`         | `125.19216.104.126`       |
+| `ContainerOptimizedOS`   | Newest usable COS image per variant                  | GKE version                           | `1.34.6-gke.1068000`      |
+| `ContainerOptimizedOS`   |                                                      | `milestone.build.build.build`         | `125.19216.104.126`       |
 | `Ubuntu` (+ `osVersion`) | Newest image of that release for cluster's K8s minor | `vYYYYMMDD`, optional trailing letter | `v20260416`, `v20251218a` |
 
 ## Examples
@@ -196,7 +207,7 @@ metadata:
 spec:
   imageSelectorTerms:
     - family: ContainerOptimizedOS
-      version: "125.19216.104.126"
+      version: "1.34.6-gke.1068000"
 ```
 
 ## Drift and disruption

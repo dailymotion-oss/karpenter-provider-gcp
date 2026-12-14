@@ -622,3 +622,25 @@ func TestGCENodeClassSwapConfigDeepCopyKeepsAutomaticSize(t *testing.T) {
 	require.False(t, copied.BootDiskSwapEncrypted())
 	require.Nil(t, (&GCENodeClass{}).BootDiskSwapConfig())
 }
+
+// TestGCENodeClassCRDContainerOptimizedOSVersionPinFormat protects the two pin forms: the OS
+// build and the GKE version, which is how a GKE node pool is pinned.
+func TestGCENodeClassCRDContainerOptimizedOSVersionPinFormat(t *testing.T) {
+	var pattern string
+	for _, v := range specSchema(t).Properties["imageSelectorTerms"].Items.Schema.XValidations {
+		if strings.HasPrefix(v.Message, "ContainerOptimizedOS version must be") {
+			m := regexp.MustCompile(`matches\('([^']+)'\)`).FindStringSubmatch(v.Rule)
+			require.Len(t, m, 2, "rule %q", v.Rule)
+			pattern = m[1]
+		}
+	}
+	require.NotEmpty(t, pattern)
+	re := regexp.MustCompile(pattern)
+
+	for _, version := range []string{"125.19216.104.126", "1.34.6-gke.1068000", "1.36.5-gke.1982000"} {
+		require.True(t, re.MatchString(version), "rejects %q", version)
+	}
+	for _, version := range []string{"1.36.5", "1.36", "1.36.5-gke", "1.36.5-gke.", "1.36.5-gke.19a", "v1.36.5-gke.1982000", "1.36.5-gke.1982000-arm", "1.36-gke.1982000", "125.19216.104", "gke-1365-gke1982000"} {
+		require.False(t, re.MatchString(version), "accepts %q", version)
+	}
+}
