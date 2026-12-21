@@ -1350,6 +1350,7 @@ func (p *DefaultProvider) setupInstanceMetadata(ctx context.Context, sourceMetad
 	}
 	patchSwapKubeEnv(target, nodeClass, swapGiB)
 	patchGPUSharingKubeEnv(target, nodeClass, isGPUInstance)
+	patchGPUPartitionKubeEnv(target, nodeClass, isGPUInstance)
 	var kubeReservedMemory string
 	target.UpdateKubeletConfig(func(config *kubeletconfig.KubeletConfiguration) {
 		applyInstanceTypeKubeReserved(config, instanceType)
@@ -1555,6 +1556,9 @@ func gpuInstanceMetadata(nodeClass *v1alpha1.GCENodeClass, instanceType *cloudpr
 	if sharing := nodeClass.Spec.GPUSharingConfig; sharing != nil {
 		labels[v1alpha1.LabelGKEGPUSharingStrategy] = sharing.Strategy.GKEValue()
 		labels[v1alpha1.LabelGKEMaxSharedClientsPerGPU] = fmt.Sprintf("%d", sharing.MaxSharedClientsPerGPU)
+	}
+	if partition := nodeClass.Spec.GPUPartitionConfig; partition != nil {
+		labels[v1alpha1.LabelGKEGPUPartitionSize] = partition.PartitionSize
 	}
 
 	return labels, gpuTaints(nodeClass)

@@ -528,6 +528,68 @@ func TestBuildInstance_DropsStaleSourceGPUSharingMetadata(t *testing.T) {
 	require.NotContains(t, kubeEnv, "SHARED_CLIENTS_PER_GPU")
 }
 
+func partitionedGPUNodeClass() *v1alpha1.GCENodeClass {
+	return &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{GPUPartitionConfig: &v1alpha1.GPUPartitionConfig{
+		PartitionSize:    "1g.24gb",
+		PartitionsPerGPU: 4,
+	}}}
+}
+
+func TestBuildInstance_GPUPartitionMetadata(t *testing.T) {
+	provider := makeProvider()
+
+	instance, err := provider.buildInstance(
+		context.Background(),
+		spotOrOnDemandNodeClaim(), partitionedGPUNodeClass(), makeGPUIT(), makeSourceMetadata("max-pods-per-node=110"),
+		makeCluster("net", "subnet", "pods", false),
+		"us-central1-a", "karpenter-gpu-partition-test",
+		karpv1.CapacityTypeOnDemand, nil, 0, "pods", testLaunchImage(partitionedGPUNodeClass()),
+	)
+
+	require.NoError(t, err)
+	kubeEnv := kubeEnvFrom(t, instance)
+	require.Contains(t, kubeEnv, "GPU_PARTITION_SIZE: 1g.24gb")
+	for _, labels := range []string{kubeLabelsFrom(t, instance), kubeEnv} {
+		require.Contains(t, labels, "cloud.google.com/gke-gpu-partition-size=1g.24gb")
+	}
+}
+
+func TestBuildInstance_GPUPartitionIgnoredForNonGPU(t *testing.T) {
+	provider := makeProvider()
+
+	instance, err := provider.buildInstance(
+		context.Background(),
+		spotOrOnDemandNodeClaim(), partitionedGPUNodeClass(), makeNonGPUIT(), makeSourceMetadata("max-pods-per-node=110"),
+		makeCluster("net", "subnet", "pods", false),
+		"us-central1-a", "karpenter-gpu-partition-test",
+		karpv1.CapacityTypeOnDemand, nil, 0, "pods", testLaunchImage(partitionedGPUNodeClass()),
+	)
+
+	require.NoError(t, err)
+	require.NotContains(t, kubeEnvFrom(t, instance), "GPU_PARTITION_SIZE")
+	require.NotContains(t, kubeLabelsFrom(t, instance), "gke-gpu-partition-size")
+}
+
+func TestBuildInstance_DropsStaleSourceGPUPartitionMetadata(t *testing.T) {
+	provider := makeProvider()
+	sourceMetadata := computeMetadataValues(map[string]string{
+		metadata.KubeLabelsKey:    "max-pods-per-node=110",
+		metadata.KubeEnvKey:       requiredSourceKubeEnv + "GPU_PARTITION_SIZE: 1g.24gb\nKUBELET_ARGS: --max-pods=110 --node-labels=max-pods-per-node=110\n",
+		metadata.KubeletConfigKey: "nodeStatusUpdateFrequency: 10s\n",
+	})
+
+	instance, err := provider.buildInstance(
+		context.Background(),
+		spotOrOnDemandNodeClaim(), &v1alpha1.GCENodeClass{}, makeGPUIT(), sourceMetadata,
+		makeCluster("net", "subnet", "pods", false),
+		"us-central1-a", "karpenter-gpu-partition-test",
+		karpv1.CapacityTypeOnDemand, nil, 0, "pods", testLaunchImage(&v1alpha1.GCENodeClass{}),
+	)
+
+	require.NoError(t, err)
+	require.NotContains(t, kubeEnvFrom(t, instance), "GPU_PARTITION_SIZE")
+}
+
 func TestApplyNodeClassKubeletConfigSetsSwap(t *testing.T) {
 	config := &kubeletconfig.KubeletConfiguration{FailSwapOn: lo.ToPtr(true)}
 	overlay := &v1alpha1.KubeletConfiguration{

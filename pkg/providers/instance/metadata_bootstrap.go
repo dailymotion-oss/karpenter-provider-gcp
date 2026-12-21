@@ -323,6 +323,19 @@ func patchGPUSharingKubeEnv(target *metadata.InstanceMetadata, nodeClass *v1alph
 	target.SetKubeEnvEntry("MAX_TIME_SHARED_CLIENTS_PER_GPU", clients)
 }
 
+// gpuPartitionSizeKubeEnvEntry is the kube-env entry GKE writes on node pools with
+// gpu_partition_size; the GPU device plugin reads it to partition each GPU at startup.
+const gpuPartitionSizeKubeEnvEntry = "GPU_PARTITION_SIZE"
+
+func patchGPUPartitionKubeEnv(target *metadata.InstanceMetadata, nodeClass *v1alpha1.GCENodeClass, isGPUInstance bool) {
+	partition := nodeClass.Spec.GPUPartitionConfig
+	if !isGPUInstance || partition == nil {
+		target.UnsetKubeEnvEntry(gpuPartitionSizeKubeEnvEntry)
+		return
+	}
+	target.SetKubeEnvEntry(gpuPartitionSizeKubeEnvEntry, partition.PartitionSize)
+}
+
 func applyInstanceTypeKubeReserved(config *kubeletconfig.KubeletConfiguration, instanceType *cloudprovider.InstanceType) {
 	mergeStringMap(&config.KubeReserved, map[string]string{
 		"cpu":               fmt.Sprintf("%dm", instanceType.Overhead.KubeReserved.Cpu().MilliValue()),

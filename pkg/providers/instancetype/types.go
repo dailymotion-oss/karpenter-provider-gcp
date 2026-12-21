@@ -53,7 +53,7 @@ func NewInstanceType(ctx context.Context, mt *computepb.MachineType, nodeClass *
 	if it == nil {
 		return nil
 	}
-	it.Requirements = computeRequirements(mt, offerings, region, ssdCount, nodeClass.Spec.GPUSharingConfig)
+	it.Requirements = computeRequirements(mt, offerings, region, ssdCount, nodeClass.Spec.GPUSharingConfig, nodeClass.Spec.GPUPartitionConfig)
 	it.Offerings = offerings
 	return it
 }
@@ -207,7 +207,7 @@ func newStaticInstanceType(ctx context.Context, mt *computepb.MachineType, nodeC
 }
 
 //nolint:gocyclo
-func computeRequirements(mt *computepb.MachineType, offerings cloudprovider.Offerings, region string, ssdCount int, gpuSharing *v1alpha1.GPUSharingConfig) scheduling.Requirements {
+func computeRequirements(mt *computepb.MachineType, offerings cloudprovider.Offerings, region string, ssdCount int, gpuSharing *v1alpha1.GPUSharingConfig, gpuPartition *v1alpha1.GPUPartitionConfig) scheduling.Requirements {
 	requirements := scheduling.NewRequirements(
 		// Well Known Upstream
 		scheduling.NewRequirement(corev1.LabelInstanceTypeStable, corev1.NodeSelectorOpIn, lo.FromPtr(mt.Name)),
@@ -239,6 +239,7 @@ func computeRequirements(mt *computepb.MachineType, offerings cloudprovider.Offe
 		scheduling.NewRequirement(v1alpha1.LabelGKEAccelerator, corev1.NodeSelectorOpDoesNotExist),
 		scheduling.NewRequirement(v1alpha1.LabelGKEGPUSharingStrategy, corev1.NodeSelectorOpDoesNotExist),
 		scheduling.NewRequirement(v1alpha1.LabelGKEMaxSharedClientsPerGPU, corev1.NodeSelectorOpDoesNotExist),
+		scheduling.NewRequirement(v1alpha1.LabelGKEGPUPartitionSize, corev1.NodeSelectorOpDoesNotExist),
 	)
 	requirements.Add(localSSDCountRequirement(ssdCount))
 	for _, label := range disktype.AllLabels() {
@@ -270,6 +271,9 @@ func computeRequirements(mt *computepb.MachineType, offerings cloudprovider.Offe
 		if gpuSharing != nil {
 			requirements.Get(v1alpha1.LabelGKEGPUSharingStrategy).Insert(gpuSharing.Strategy.GKEValue())
 			requirements.Get(v1alpha1.LabelGKEMaxSharedClientsPerGPU).Insert(fmt.Sprintf("%d", gpuSharing.MaxSharedClientsPerGPU))
+		}
+		if gpuPartition != nil {
+			requirements.Get(v1alpha1.LabelGKEGPUPartitionSize).Insert(gpuPartition.PartitionSize)
 		}
 	}
 
@@ -347,12 +351,20 @@ func computeCapacity(ctx context.Context, mt *computepb.MachineType, nodeClass *
 	return resourceList
 }
 
-// gpuClientsPerGPU is how many nvidia.com/gpu the device plugin advertises per physical GPU.
+// gpuClientsPerGPU is how many nvidia.com/gpu the device plugin advertises per physical GPU:
+// one per partition when the GPU is partitioned, times the shared clients when it is shared.
 func gpuClientsPerGPU(nodeClass *v1alpha1.GCENodeClass) int64 {
-	if nodeClass == nil || nodeClass.Spec.GPUSharingConfig == nil || nodeClass.Spec.GPUSharingConfig.MaxSharedClientsPerGPU < 1 {
+	if nodeClass == nil {
 		return 1
 	}
-	return int64(nodeClass.Spec.GPUSharingConfig.MaxSharedClientsPerGPU)
+	clients := int64(1)
+	if partition := nodeClass.Spec.GPUPartitionConfig; partition != nil && partition.PartitionsPerGPU >= 1 {
+		clients *= int64(partition.PartitionsPerGPU)
+	}
+	if sharing := nodeClass.Spec.GPUSharingConfig; sharing != nil && sharing.MaxSharedClientsPerGPU >= 1 {
+		clients *= int64(sharing.MaxSharedClientsPerGPU)
+	}
+	return clients
 }
 
 // visibleCPUs is the number of vCPUs the guest OS sees, which is what the

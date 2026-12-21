@@ -263,6 +263,25 @@ func TestGCENodeClassCRDGPUSharingConfig(t *testing.T) {
 	require.Equal(t, float64(48), *clients.Maximum)
 }
 
+func TestGCENodeClassCRDGPUPartitionConfig(t *testing.T) {
+	partition := specSchema(t).Properties["gpuPartitionConfig"]
+	require.ElementsMatch(t, []string{"partitionSize", "partitionsPerGPU"}, partition.Required)
+
+	size := regexp.MustCompile(partition.Properties["partitionSize"].Pattern)
+	for _, valid := range []string{"1g.24gb", "2g.10gb", "7g.40gb"} {
+		require.True(t, size.MatchString(valid), "%s must be accepted", valid)
+	}
+	for _, invalid := range []string{"", "24gb", "1g", "1g.24", "1g.24gb,2g.48gb"} {
+		require.False(t, size.MatchString(invalid), "%q must be rejected", invalid)
+	}
+
+	count := partition.Properties["partitionsPerGPU"]
+	require.NotNil(t, count.Minimum)
+	require.NotNil(t, count.Maximum)
+	require.Equal(t, float64(1), *count.Minimum)
+	require.Equal(t, float64(16), *count.Maximum)
+}
+
 func TestGCENodeClassCRDUbuntuVersionPinFormat(t *testing.T) {
 	celPattern := regexp.MustCompile(`matches\('([^']+)'\)`)
 	term := specSchema(t).Properties["imageSelectorTerms"].Items.Schema

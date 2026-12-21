@@ -216,6 +216,31 @@ spec:
                 - latest
                 - disabled
                 type: string
+              gpuPartitionConfig:
+                description: |-
+                  GPUPartitionConfig splits each physical GPU into fixed-size partitions (NVIDIA
+                  Multi-Instance GPU). Mirrors the GKE node pool guest_accelerator.gpu_partition_size field.
+                  Ignored for non-GPU instance types.
+                properties:
+                  partitionSize:
+                    description: |-
+                      PartitionSize is the partition size the GKE device plugin creates on each GPU,
+                      for example "1g.24gb". GKE rejects sizes the GPU model does not support.
+                    pattern: ^[0-9]+g\.[0-9]+gb$
+                    type: string
+                  partitionsPerGPU:
+                    description: |-
+                      PartitionsPerGPU is how many partitions of that size one physical GPU yields.
+                      The node advertises this many nvidia.com/gpu per GPU, and Karpenter schedules
+                      against it: a wrong value makes Karpenter create too many or too few nodes.
+                    format: int32
+                    maximum: 16
+                    minimum: 1
+                    type: integer
+                required:
+                - partitionSize
+                - partitionsPerGPU
+                type: object
               gpuSharingConfig:
                 description: |-
                   GPUSharingConfig lets multiple containers share each physical GPU.

@@ -170,6 +170,11 @@ type GCENodeClassSpec struct {
 	// Ignored for non-GPU instance types.
 	// +optional
 	GPUSharingConfig *GPUSharingConfig `json:"gpuSharingConfig,omitempty"`
+	// GPUPartitionConfig splits each physical GPU into fixed-size partitions (NVIDIA
+	// Multi-Instance GPU). Mirrors the GKE node pool guest_accelerator.gpu_partition_size field.
+	// Ignored for non-GPU instance types.
+	// +optional
+	GPUPartitionConfig *GPUPartitionConfig `json:"gpuPartitionConfig,omitempty"`
 	// LocalSsdMode exposes local SSDs as raw devices or kubelet ephemeral storage.
 	// +kubebuilder:default=RawBlock
 	// +optional
@@ -220,6 +225,22 @@ type GPUSharingConfig struct {
 	// +kubebuilder:validation:Maximum=48
 	// +required
 	MaxSharedClientsPerGPU int32 `json:"maxSharedClientsPerGPU"`
+}
+
+// GPUPartitionConfig configures GPU partitioning on GPU nodes.
+type GPUPartitionConfig struct {
+	// PartitionSize is the partition size the GKE device plugin creates on each GPU,
+	// for example "1g.24gb". GKE rejects sizes the GPU model does not support.
+	// +kubebuilder:validation:Pattern=`^[0-9]+g\.[0-9]+gb$`
+	// +required
+	PartitionSize string `json:"partitionSize"`
+	// PartitionsPerGPU is how many partitions of that size one physical GPU yields.
+	// The node advertises this many nvidia.com/gpu per GPU, and Karpenter schedules
+	// against it: a wrong value makes Karpenter create too many or too few nodes.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16
+	// +required
+	PartitionsPerGPU int32 `json:"partitionsPerGPU"`
 }
 
 // VirtualNIC configures the Google Virtual NIC (gVNIC) feature, matching GKE VirtualNIC.

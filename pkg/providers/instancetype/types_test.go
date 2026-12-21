@@ -670,7 +670,7 @@ func TestComputeRequirementsIncludesDiskTypeCompatibility(t *testing.T) {
 			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-central1-a"),
 			scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, karpv1.CapacityTypeOnDemand),
 		),
-	}}, "us-central1", 0, nil)
+	}}, "us-central1", 0, nil, nil)
 
 	assert.Equal(t, corev1.NodeSelectorOpIn, requirements.Get("disk-type.gke.io/pd-balanced").Operator())
 	assert.Equal(t, []string{"true"}, requirements.Get("disk-type.gke.io/pd-balanced").Values())
@@ -698,7 +698,7 @@ func TestComputeRequirementsRejectsPersistentDiskOnHyperdiskOnlyFamilies(t *test
 				Name:      lo.ToPtr(name),
 				GuestCpus: lo.ToPtr[int32](4),
 				MemoryMb:  lo.ToPtr[int32](16384),
-			}, nil, "us-central1", 0, nil)
+			}, nil, "us-central1", 0, nil, nil)
 
 			for _, diskType := range []string{"pd-balanced", "pd-ssd"} {
 				label := "disk-type.gke.io/" + diskType
@@ -722,7 +722,7 @@ func TestZ4DDiskTypeRequirements(t *testing.T) {
 		GuestCpus:        lo.ToPtr[int32](8),
 		MemoryMb:         lo.ToPtr[int32](64512),
 		BundledLocalSsds: &computepb.BundledLocalSsds{PartitionCount: lo.ToPtr[int32](1)},
-	}, nil, "us-central1", 1, nil)
+	}, nil, "us-central1", 1, nil, nil)
 
 	require.Equal(t, []string{"1"}, requirements.Get(v1alpha1.LabelInstanceLocalSsdCount).Values())
 	for _, diskType := range []string{"hyperdisk-balanced", "hyperdisk-balanced-high-availability", "hyperdisk-extreme", "hyperdisk-throughput", "hyperdisk-ml"} {
@@ -760,7 +760,7 @@ func TestZ4MRequirements(t *testing.T) {
 				Name: lo.ToPtr(tc.shape), GuestCpus: lo.ToPtr(tc.cpus), MemoryMb: lo.ToPtr(tc.memoryMiB),
 				Architecture:     lo.ToPtr("X86_64"),
 				BundledLocalSsds: &computepb.BundledLocalSsds{PartitionCount: lo.ToPtr(tc.partitions)},
-			}, nil, "us-central1", int(tc.partitions), nil)
+			}, nil, "us-central1", int(tc.partitions), nil, nil)
 
 			require.Equal(t, []string{"amd64"}, requirements.Get(corev1.LabelArchStable).Values())
 			require.Equal(t, []string{"z4m"}, requirements.Get(v1alpha1.LabelInstanceFamily).Values())
@@ -1290,7 +1290,8 @@ func TestComputeRequirements(t *testing.T) {
 			tt.expected.Add(scheduling.NewRequirement(v1alpha1.LabelInstanceBareMetal, corev1.NodeSelectorOpIn, "false"))
 			tt.expected.Add(scheduling.NewRequirement(v1alpha1.LabelGKEGPUSharingStrategy, corev1.NodeSelectorOpDoesNotExist))
 			tt.expected.Add(scheduling.NewRequirement(v1alpha1.LabelGKEMaxSharedClientsPerGPU, corev1.NodeSelectorOpDoesNotExist))
-			got := computeRequirements(tt.mt, tt.offerings, tt.region, tt.ssdCount, nil)
+			tt.expected.Add(scheduling.NewRequirement(v1alpha1.LabelGKEGPUPartitionSize, corev1.NodeSelectorOpDoesNotExist))
+			got := computeRequirements(tt.mt, tt.offerings, tt.region, tt.ssdCount, nil, nil)
 
 			// Validate keys present in got
 			for key := range got {
@@ -1418,6 +1419,72 @@ func TestNewInstanceTypeGPUTimeSharing(t *testing.T) {
 		assert.Equal(t, int64(0), gpuCapacity.Value())
 		assert.Equal(t, corev1.NodeSelectorOpDoesNotExist, it.Requirements.Get(v1alpha1.LabelGKEGPUSharingStrategy).Operator())
 		assert.Error(t, it.Requirements.Compatible(sharedSelector))
+	})
+}
+
+func TestNewInstanceTypeGPUPartition(t *testing.T) {
+	ctx := options.ToContext(context.Background(), &options.Options{VMMemoryOverheadPercent: 0.07})
+	partitioned := v1alpha1.GCENodeClassSpec{GPUPartitionConfig: &v1alpha1.GPUPartitionConfig{
+		PartitionSize:    "1g.24gb",
+		PartitionsPerGPU: 4,
+	}}
+	offerings := cloudprovider.Offerings{{
+		Available: true,
+		Requirements: scheduling.NewRequirements(
+			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-central1-a"),
+			scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, karpv1.CapacityTypeOnDemand),
+		),
+	}}
+	partitionSelector := scheduling.NewRequirements(
+		scheduling.NewRequirement(v1alpha1.LabelGKEGPUPartitionSize, corev1.NodeSelectorOpIn, "1g.24gb"),
+	)
+	gpuMachine := &computepb.MachineType{
+		Name:      lo.ToPtr("g4-standard-48"),
+		GuestCpus: lo.ToPtr[int32](48),
+		MemoryMb:  lo.ToPtr[int32](184320),
+		Accelerators: []*computepb.Accelerators{{
+			GuestAcceleratorType:  lo.ToPtr("nvidia-rtx-pro-6000"),
+			GuestAcceleratorCount: lo.ToPtr[int32](1),
+		}},
+	}
+
+	t.Run("GPU machine advertises one GPU per partition", func(t *testing.T) {
+		it := NewInstanceType(ctx, gpuMachine, &v1alpha1.GCENodeClass{Spec: partitioned}, "us-central1", offerings, 0)
+		require.NotNil(t, it)
+		gpuCapacity := it.Capacity[v1alpha1.ResourceNVIDIAGPU]
+		assert.Equal(t, int64(4), gpuCapacity.Value())
+		assert.Equal(t, "1", it.Requirements.Get(v1alpha1.LabelInstanceGPUCount).Any())
+		assert.NoError(t, it.Requirements.Compatible(partitionSelector))
+	})
+
+	t.Run("partitions and shared clients multiply", func(t *testing.T) {
+		spec := partitioned
+		spec.GPUSharingConfig = &v1alpha1.GPUSharingConfig{Strategy: v1alpha1.GPUSharingStrategyTimeSharing, MaxSharedClientsPerGPU: 3}
+		it := NewInstanceType(ctx, gpuMachine, &v1alpha1.GCENodeClass{Spec: spec}, "us-central1", offerings, 0)
+		require.NotNil(t, it)
+		gpuCapacity := it.Capacity[v1alpha1.ResourceNVIDIAGPU]
+		assert.Equal(t, int64(12), gpuCapacity.Value())
+	})
+
+	t.Run("unpartitioned node class does not match a partition selector", func(t *testing.T) {
+		it := NewInstanceType(ctx, gpuMachine, &v1alpha1.GCENodeClass{}, "us-central1", offerings, 0)
+		require.NotNil(t, it)
+		gpuCapacity := it.Capacity[v1alpha1.ResourceNVIDIAGPU]
+		assert.Equal(t, int64(1), gpuCapacity.Value())
+		assert.Error(t, it.Requirements.Compatible(partitionSelector))
+	})
+
+	t.Run("non-GPU machine ignores partitioning", func(t *testing.T) {
+		mt := &computepb.MachineType{
+			Name:      lo.ToPtr("n2-standard-4"),
+			GuestCpus: lo.ToPtr[int32](4),
+			MemoryMb:  lo.ToPtr[int32](16384),
+		}
+		it := NewInstanceType(ctx, mt, &v1alpha1.GCENodeClass{Spec: partitioned}, "us-central1", offerings, 0)
+		require.NotNil(t, it)
+		gpuCapacity := it.Capacity[v1alpha1.ResourceNVIDIAGPU]
+		assert.Equal(t, int64(0), gpuCapacity.Value())
+		assert.Error(t, it.Requirements.Compatible(partitionSelector))
 	})
 }
 

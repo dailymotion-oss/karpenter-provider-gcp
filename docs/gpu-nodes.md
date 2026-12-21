@@ -123,6 +123,42 @@ nodeSelector:
 
 Only `TimeSharing` is supported. Time-sharing gives no memory or fault isolation between containers on the same GPU. The field is ignored for non-GPU instance types.
 
+## GPU partitioning
+
+GKE can split one physical GPU into fixed-size partitions (NVIDIA Multi-Instance GPU), each with its own memory. Set `gpuPartitionConfig` on a `GCENodeClass` to provision nodes the same way a GKE node pool with `gpu_partition_size` does:
+
+```yaml
+apiVersion: karpenter.k8s.gcp/v1alpha1
+kind: GCENodeClass
+metadata:
+  name: gpu-partitioned
+spec:
+  autoGPUTaint: true
+  gpuPartitionConfig:
+    partitionSize: 1g.24gb
+    partitionsPerGPU: 4
+  imageSelectorTerms:
+    - family: ContainerOptimizedOS
+      channel: cluster
+```
+
+On GPU instance types from this NodeClass, Karpenter:
+
+- writes `GPU_PARTITION_SIZE` into kube-env, which the GKE NVIDIA device plugin reads to partition each GPU at startup;
+- labels the node with `cloud.google.com/gke-gpu-partition-size=<size>`;
+- schedules against `nvidia.com/gpu` capacity of GPU count × `partitionsPerGPU`. A `g4-standard-48` (1 × RTX PRO 6000) with `partitionSize: 1g.24gb` and `partitionsPerGPU: 4` offers `nvidia.com/gpu: 4`.
+
+`partitionsPerGPU` is not derived from the size: it depends on the GPU model, so state how many partitions of that size one GPU yields ([GKE documentation](https://cloud.google.com/kubernetes-engine/docs/how-to/gpus-multi)). A wrong value does not change what the node advertises, only how many nodes Karpenter creates for pending pods.
+
+Workloads opt in with the same node selector they use on GKE node pools, and request `nvidia.com/gpu: 1` per partition:
+
+```yaml
+nodeSelector:
+  cloud.google.com/gke-gpu-partition-size: 1g.24gb
+```
+
+With `gpuSharingConfig` set as well, each partition is time-shared and the capacity is multiplied again. The field is ignored for non-GPU instance types.
+
 ## Example
 
 See [`docs/examples/gpu.md`](examples/gpu.md) for a complete `GCENodeClass` + `NodePool` configuration.

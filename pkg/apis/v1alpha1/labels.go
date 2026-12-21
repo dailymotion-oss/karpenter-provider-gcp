@@ -55,6 +55,7 @@ func init() {
 		LabelGKECPUScalingLevel,
 		LabelGKEGPUSharingStrategy,
 		LabelGKEMaxSharedClientsPerGPU,
+		LabelGKEGPUPartitionSize,
 	)
 	karpv1.WellKnownLabels = karpv1.WellKnownLabels.Insert(disktype.AllLabels()...)
 }
@@ -145,6 +146,9 @@ var (
 	// Corresponds to GCENodeClass.spec.gpuSharingConfig.
 	LabelGKEGPUSharingStrategy     = "cloud.google.com/gke-gpu-sharing-strategy"
 	LabelGKEMaxSharedClientsPerGPU = "cloud.google.com/gke-max-shared-clients-per-gpu"
+	// LabelGKEGPUPartitionSize is the label GKE puts on nodes whose GPUs are partitioned.
+	// Corresponds to GCENodeClass.spec.gpuPartitionConfig.
+	LabelGKEGPUPartitionSize = "cloud.google.com/gke-gpu-partition-size"
 
 	LabelNodeClass                           = apis.Group + "/gcenodeclass"
 	LabelTopologyZoneID                      = "topology.k8s.gcp/zone-id"
