@@ -3920,3 +3920,24 @@ func TestRenderDiskPropertiesBootDiskSwapDoesNotMutateNodeClass(t *testing.T) {
 		{Boot: true, SizeGiB: 100, Category: "pd-balanced"},
 	}, nodeClass.Spec.Disks, "the provider must not reorder or extend the node class's disks")
 }
+
+// The Compute API does not return initializeParams when an instance is read back.
+func TestResolveInstanceImage_ReadBackInstanceUsesRecordedBootImage(t *testing.T) {
+	t.Parallel()
+
+	const image = "projects/gke-node-images/global/images/gke-1365-gke1982000-cos-129-19506-578-9-c-pre"
+	readBack := &compute.Instance{
+		Disks: []*compute.AttachedDisk{{Boot: true}},
+		Metadata: &compute.Metadata{Items: []*compute.MetadataItems{
+			{Key: "kube-env", Value: lo.ToPtr("x")},
+			{Key: bootImageMetadataKey, Value: lo.ToPtr(image)},
+		}},
+	}
+	require.Equal(t, image, resolveInstanceImage(readBack))
+
+	p := &DefaultProvider{projectID: "my-project"}
+	adopted := p.adoptExistingInstance(context.Background(), readBack, karpv1.CapacityTypeSpot)
+	require.Equal(t, image, adopted.ImageID)
+
+	require.Empty(t, resolveInstanceImage(&compute.Instance{Disks: []*compute.AttachedDisk{{Boot: true}}}))
+}

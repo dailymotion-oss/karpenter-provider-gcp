@@ -65,6 +65,9 @@ func TestNewLaunchSameArchitectureUsesOnePreparedImageAndCoreRelease(t *testing.
 		"us-central1-a", "prepared-launch", karpv1.CapacityTypeOnDemand, nil, 0, "pods", selected)
 	require.NoError(t, err)
 	require.Equal(t, "projects/test/global/images/selected-pin", instance.Disks[0].InitializeParams.SourceImage)
+	// Read back from the API, the instance has no initializeParams: the image must still be known.
+	readBack := &compute.Instance{Disks: []*compute.AttachedDisk{{Boot: true}}, Metadata: instance.Metadata}
+	require.Equal(t, "projects/test/global/images/selected-pin", resolveInstanceImage(readBack))
 	env := kubeEnvFrom(t, instance)
 	require.Contains(t, env, "KUBELET_VERSION: v1.36.4-gke.2046003")
 	require.Contains(t, env, "SERVER_BINARY_TAR_URL: "+bundle.ServerBinaryURL)

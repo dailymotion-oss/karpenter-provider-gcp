@@ -768,17 +768,27 @@ func handleResourceNotReadyError(err error, retryable bool) (bool, error) {
 	return retryable, err
 }
 
+// bootImageMetadataKey records the boot image on the instance. The Compute API only returns
+// initializeParams on the instance being inserted, never when reading it back, so an instance
+// found again later (adopted after a create that timed out, or listed) would otherwise have no
+// known image and be reported as image-drifted.
+const bootImageMetadataKey = "karpenter-boot-image"
+
 func resolveInstanceImage(instance *compute.Instance) string {
-	image, ok := lo.Find(instance.Disks, func(disk *compute.AttachedDisk) bool {
+	if image, ok := lo.Find(instance.Disks, func(disk *compute.AttachedDisk) bool {
 		return disk.Boot
-	})
-	if !ok {
+	}); ok && image.InitializeParams != nil && image.InitializeParams.SourceImage != "" {
+		return image.InitializeParams.SourceImage
+	}
+	if instance.Metadata == nil {
 		return ""
 	}
-	if image.InitializeParams == nil {
-		return ""
+	for _, item := range instance.Metadata.Items {
+		if item != nil && item.Key == bootImageMetadataKey {
+			return lo.FromPtr(item.Value)
+		}
 	}
-	return image.InitializeParams.SourceImage
+	return ""
 }
 
 // getCapacityType selects spot if both constraints are flexible and there is an
@@ -1167,6 +1177,9 @@ func (p *DefaultProvider) buildInstance(ctx context.Context, nodeClaim *karpv1.N
 		Labels:            instanceMetadata.ToComputeInstanceLabels(),
 		Scheduling:        setupScheduling(capacityType, nodeClass),
 		Tags:              buildInstanceTags(p.clusterName, clusterConfig.Id, nodeClass.Spec.NetworkTags),
+	}
+	if image := resolveInstanceImage(instance); image != "" {
+		instance.Metadata.Items = append(instance.Metadata.Items, &compute.MetadataItems{Key: bootImageMetadataKey, Value: lo.ToPtr(image)})
 	}
 	if nodeClass.Spec.NetworkConfig != nil {
 		instance.CanIpForward = nodeClass.Spec.NetworkConfig.CanIPForward
@@ -1823,13 +1836,6 @@ func parseCreationTime(ts string) time.Time {
 	return parsed
 }
 
-func getBootImageID(inst *compute.Instance) string {
-	if len(inst.Disks) > 0 && inst.Disks[0].InitializeParams != nil {
-		return inst.Disks[0].InitializeParams.SourceImage
-	}
-	return ""
-}
-
 func resolveCapacityType(sched *compute.Scheduling) string {
 	if sched != nil && sched.ProvisioningModel == "SPOT" {
 		return karpv1.CapacityTypeSpot
@@ -2001,7 +2007,7 @@ func (p *DefaultProvider) syncInstances(ctx context.Context) error {
 					Type:         inst.MachineType[strings.LastIndex(inst.MachineType, "/")+1:], // just for matching "e2-standard-2"
 					Location:     zone,
 					ProjectID:    p.projectID,
-					ImageID:      getBootImageID(inst),
+					ImageID:      resolveInstanceImage(inst),
 					CreationTime: parseCreationTime(inst.CreationTimestamp),
 					CapacityType: resolveCapacityType(inst.Scheduling),
 					Labels:       inst.Labels,
