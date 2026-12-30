@@ -19,6 +19,7 @@ package gke
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,7 +34,10 @@ import (
 )
 
 const (
-	zoneCacheExpiration      = 5 * time.Minute
+	zoneCacheExpiration = 5 * time.Minute
+	// staleZoneCacheExpiration is how long the zones of an earlier listing are served after a
+	// failed one before Compute Engine is asked again.
+	staleZoneCacheExpiration = 30 * time.Second
 	zoneCacheCleanupInterval = 1 * time.Minute
 	// Cluster location changes are visible after the cached cluster config expires.
 	clusterCacheTTL      = 30 * time.Minute
@@ -42,6 +46,12 @@ const (
 	zoneCacheKey         = "zone-cache"
 	clusterCacheKey      = "cluster"
 	serverConfigCacheKey = "server-config"
+
+	// zoneStatusUp is the status Compute Engine reports for a zone that accepts new VMs.
+	zoneStatusUp = "UP"
+	// aiZoneSuffixPrefix starts the part of an AI zone's name that follows its region, as in
+	// "europe-west4-ai1a". Standard zones have a single letter there.
+	aiZoneSuffixPrefix = "ai"
 )
 
 // IsMultiNetworkingEnabled interprets the networking capability in the fetched cluster config.
@@ -50,6 +60,9 @@ func IsMultiNetworkingEnabled(cluster *containerv1.Cluster) bool {
 }
 
 type Provider interface {
+	// ResolveClusterZones returns, sorted, the zones the cluster's nodes can run in: every
+	// usable zone of the region for a regional cluster, the cluster's node locations for a
+	// zonal one. A NodePool's zone requirement narrows them further.
 	ResolveClusterZones(ctx context.Context) ([]string, error)
 	GetClusterConfig(ctx context.Context) (*containerv1.Cluster, error)
 	InvalidateClusterConfig()
@@ -69,6 +82,11 @@ type DefaultProvider struct {
 	zoneCache         *cache.Cache
 	clusterCache      *cache.Cache
 	serverConfigCache *cache.Cache
+
+	regionZonesMu sync.Mutex
+	// regionZones holds what the last successful listing of a regional cluster's region
+	// returned. It is nil until a listing succeeds, and never modified once stored.
+	regionZones []string
 }
 
 func NewDefaultProvider(computeService *compute.Service, containerService *containerv1.Service, projectID, nodeLocation, clusterName string) Provider {
@@ -93,6 +111,14 @@ func (p *DefaultProvider) ResolveClusterZones(ctx context.Context) ([]string, er
 	cluster, err := p.GetClusterConfig(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if isRegion(cluster.Location) {
+		zones, expiration, err := p.regionalClusterZones(ctx, cluster)
+		if err != nil {
+			return nil, err
+		}
+		p.zoneCache.Set(zoneCacheKey, zones, expiration)
+		return zones, nil
 	}
 	if len(cluster.Locations) != 0 {
 		zones := append([]string(nil), cluster.Locations...)
@@ -131,6 +157,67 @@ func (p *DefaultProvider) ResolveClusterZones(ctx context.Context) ([]string, er
 
 	sort.Strings(zones)
 	p.zoneCache.Set(zoneCacheKey, zones, cache.DefaultExpiration)
+	return zones, nil
+}
+
+// isRegion reports whether a GKE cluster location names a region ("europe-west4") rather
+// than a zone ("europe-west4-a"). GKE sets Cluster.Location to the region of a regional
+// cluster and to the control plane's zone of a zonal one.
+func isRegion(location string) bool {
+	return strings.Count(location, "-") == 1
+}
+
+// regionalClusterZones returns the standard zones of a regional cluster's region that are UP,
+// plus the cluster's node locations, and how long the result may be cached. The cloud
+// controller manager of a regional cluster manages the nodes of every zone of the region, so
+// nodes are not limited to the node locations. The node locations stay in the result whatever
+// their status or kind, so that it never loses a zone existing nodes run in: an instance type
+// whose offering in a node's zone disappears drifts that node. For the same reason a failed
+// listing keeps the previous result, cached for a shorter time, rather than falling back to
+// the node locations; it is an error only when no listing has succeeded yet.
+func (p *DefaultProvider) regionalClusterZones(ctx context.Context, cluster *containerv1.Cluster) ([]string, time.Duration, error) {
+	expiration := zoneCacheExpiration
+	listed, err := p.listRegionZones(ctx, cluster.Location)
+	p.regionZonesMu.Lock()
+	if err == nil {
+		p.regionZones = listed
+	} else {
+		listed = p.regionZones
+	}
+	p.regionZonesMu.Unlock()
+	if err != nil {
+		if listed == nil {
+			return nil, 0, err
+		}
+		log.FromContext(ctx).Error(err, "using the zones of the last successful listing", "region", cluster.Location)
+		expiration = staleZoneCacheExpiration
+	}
+
+	zones := append(slices.Clone(cluster.Locations), listed...)
+	if len(zones) == 0 {
+		return nil, 0, fmt.Errorf("no zones found for region: %s", cluster.Location)
+	}
+	slices.Sort(zones)
+	return slices.Compact(zones), expiration, nil
+}
+
+// listRegionZones returns the standard zones of region that are UP. AI zones are left out:
+// they only take reserved capacity, and a cluster uses one only as a node location.
+func (p *DefaultProvider) listRegionZones(ctx context.Context, region string) ([]string, error) {
+	zones := []string{}
+	prefix := region + "-"
+	err := p.computeService.Zones.List(p.projectID).Pages(ctx, func(page *compute.ZoneList) error {
+		for _, z := range page.Items {
+			suffix, inRegion := strings.CutPrefix(z.Name, prefix)
+			if inRegion && z.Status == zoneStatusUp && !strings.HasPrefix(suffix, aiZoneSuffixPrefix) {
+				zones = append(zones, z.Name)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing zones of region %s: %w", region, err)
+	}
 	return zones, nil
 }
 

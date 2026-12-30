@@ -51,6 +51,7 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/metadata"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/operator/options"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/gke"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instancetype"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/nodepooltemplate"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
@@ -840,7 +841,86 @@ func TestSelectZone_FailsWhenNoZonesMatchRequirement(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `no zones match topology requirement "topology.kubernetes.io/zone"`)
 	require.Contains(t, err.Error(), "requested zones europe-west4-b")
-	require.Contains(t, err.Error(), "configured GKE cluster locations europe-west4-a,europe-west4-c")
+	require.Contains(t, err.Error(), "zones available to the GKE cluster europe-west4-a,europe-west4-c")
+}
+
+// newSelectZoneProvider resolves zones through the real GKE provider, for a cluster at
+// location whose only node location is europe-west4-a, in a region with three UP zones.
+func newSelectZoneProvider(t *testing.T, location string) *DefaultProvider {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/projects/p/locations/" + location + "/clusters/test-cluster":
+			_ = json.NewEncoder(w).Encode(&containerv1.Cluster{
+				Name: "test-cluster", Location: location, Locations: []string{"europe-west4-a"},
+			})
+		case "/projects/p/zones":
+			_ = json.NewEncoder(w).Encode(&compute.ZoneList{Items: []*compute.Zone{
+				{Name: "europe-west4-a", Status: "UP"},
+				{Name: "europe-west4-b", Status: "UP"},
+				{Name: "europe-west4-c", Status: "UP"},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	computeService, err := compute.NewService(context.Background(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	require.NoError(t, err)
+	containerService, err := containerv1.NewService(context.Background(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	require.NoError(t, err)
+
+	return &DefaultProvider{
+		gkeProvider:          gke.NewDefaultProvider(computeService, containerService, "p", location, "test-cluster"),
+		unavailableOfferings: unavailableofferings.NewUnavailableOfferings(),
+	}
+}
+
+func zoneCNodeClaimAndInstanceType() (*karpv1.NodeClaim, *cloudprovider.InstanceType) {
+	nodeClaim := &karpv1.NodeClaim{
+		Spec: karpv1.NodeClaimSpec{
+			Requirements: []karpv1.NodeSelectorRequirementWithMinValues{
+				{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"europe-west4-c"}},
+			},
+		},
+	}
+	instanceType := &cloudprovider.InstanceType{
+		Name: "n2-standard-4",
+		Offerings: cloudprovider.Offerings{
+			{
+				Available: true,
+				Requirements: scheduling.NewRequirements(
+					scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "europe-west4-c"),
+					scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, karpv1.CapacityTypeOnDemand),
+				),
+			},
+		},
+	}
+	return nodeClaim, instanceType
+}
+
+func TestSelectZone_RegionalClusterLaunchesOutsideItsNodeLocations(t *testing.T) {
+	t.Parallel()
+
+	p := newSelectZoneProvider(t, "europe-west4")
+	nodeClaim, instanceType := zoneCNodeClaimAndInstanceType()
+
+	zone, err := p.selectZone(context.Background(), nodeClaim, instanceType, karpv1.CapacityTypeOnDemand)
+	require.NoError(t, err)
+	require.Equal(t, "europe-west4-c", zone)
+}
+
+func TestSelectZone_ZonalClusterRefusesZonesOutsideItsNodeLocations(t *testing.T) {
+	t.Parallel()
+
+	p := newSelectZoneProvider(t, "europe-west4-a")
+	nodeClaim, instanceType := zoneCNodeClaimAndInstanceType()
+
+	_, err := p.selectZone(context.Background(), nodeClaim, instanceType, karpv1.CapacityTypeOnDemand)
+	require.ErrorContains(t, err, `no zones match topology requirement "topology.kubernetes.io/zone"`)
+	require.ErrorContains(t, err, "requested zones europe-west4-c, zones available to the GKE cluster europe-west4-a")
 }
 
 func TestAdoptExistingInstance_PopulatesFieldsFromGCEInstance(t *testing.T) {

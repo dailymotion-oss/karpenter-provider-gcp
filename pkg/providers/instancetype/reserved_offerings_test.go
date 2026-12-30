@@ -17,6 +17,7 @@ package instancetype
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"cloud.google.com/go/compute/apiv1/computepb"
@@ -122,6 +123,41 @@ func TestReservedOfferingForMatchingReservation(t *testing.T) {
 	// The instance type advertises the capacity type and the reservation.
 	require.True(t, it.Requirements.Get(karpv1.CapacityTypeLabelKey).Has(karpv1.CapacityTypeReserved))
 	require.Equal(t, []string{"100"}, it.Requirements.Get(cloudprovider.ReservationIDLabel).Values())
+}
+
+func offeringZones(offerings cloudprovider.Offerings) []string {
+	zones := lo.Uniq(lo.Map(offerings, func(o *cloudprovider.Offering, _ int) string { return o.Zone() }))
+	slices.Sort(zones)
+	return zones
+}
+
+// The cluster's zones are those of its region; an instance type has offerings only in the
+// zones Compute Engine offers its machine type in.
+func TestNoOfferingInAZoneWithoutTheMachineType(t *testing.T) {
+	p := newReservedTestProvider(nil)
+	p.gkeProvider = &fakeGKEProvider{zones: []string{"us-central1-a", "us-central1-b", "us-central1-c"}}
+	p.instanceTypesOfferings["n2-standard-4"] = sets.New("us-central1-a", "us-central1-c")
+
+	ctx := reservedCapacityContext(false)
+	require.Equal(t, []string{"us-central1-a", "us-central1-c"},
+		offeringZones(listInstanceType(t, ctx, p, reservedNodeClass(), "n2-standard-4").Offerings))
+	require.Equal(t, []string{"us-central1-a"},
+		offeringZones(listInstanceType(t, ctx, p, reservedNodeClass(), "g2-standard-16").Offerings))
+}
+
+func TestReservedOfferingOnlyInAZoneWithTheMachineType(t *testing.T) {
+	p := newReservedTestProvider(map[string]int{"100": 1, "200": 1})
+	p.gkeProvider = &fakeGKEProvider{zones: []string{"us-central1-a", "us-central1-b", "us-central1-c"}}
+	p.instanceTypesOfferings["g2-standard-16"] = sets.New("us-central1-a", "us-central1-c")
+
+	inC, inB := l4Reservation("100"), l4Reservation("200")
+	inC.Zone, inB.Zone = "us-central1-c", "us-central1-b"
+
+	it := listInstanceType(t, reservedCapacityContext(true), p, reservedNodeClass(inC, inB), "g2-standard-16")
+	reserved := reservedOfferings(it)
+	require.Len(t, reserved, 1)
+	require.Equal(t, "us-central1-c", reserved[0].Zone())
+	require.Equal(t, "100", reserved[0].ReservationID())
 }
 
 func TestReservedOfferingPerReservation(t *testing.T) {

@@ -31,10 +31,16 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
 )
 
-// fakeGKEProvider returns a fixed zone list without making GCP API calls.
-type fakeGKEProvider struct{}
+// fakeGKEProvider returns a fixed zone list without making GCP API calls:
+// zones when set, us-central1-a otherwise.
+type fakeGKEProvider struct {
+	zones []string
+}
 
 func (f *fakeGKEProvider) ResolveClusterZones(_ context.Context) ([]string, error) {
+	if f.zones != nil {
+		return f.zones, nil
+	}
 	return []string{"us-central1-a"}, nil
 }
 

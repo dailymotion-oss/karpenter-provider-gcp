@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/require"
@@ -144,6 +146,194 @@ func TestResolveClusterZones_FallsBackToRegionZonesWhenClusterLocationsEmpty(t *
 	zones, err := p.ResolveClusterZones(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []string{"europe-west4-a", "europe-west4-c"}, zones)
+}
+
+// zonesAPI serves one cluster and the project's zones, one page of the listing per element
+// of pages, and counts the listings. It fails the listing while fail is set.
+type zonesAPI struct {
+	pages    atomic.Pointer[[][]*computev1.Zone]
+	fail     atomic.Bool
+	listings atomic.Int32
+}
+
+func upZones(names ...string) []*computev1.Zone {
+	zones := make([]*computev1.Zone, 0, len(names))
+	for _, name := range names {
+		zones = append(zones, &computev1.Zone{Name: name, Status: "UP"})
+	}
+	return zones
+}
+
+func newZonesAPI(t *testing.T, cluster *containerv1.Cluster, pages ...[]*computev1.Zone) (*zonesAPI, *DefaultProvider) {
+	t.Helper()
+	api := &zonesAPI{}
+	api.pages.Store(&pages)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/projects/p/locations/" + cluster.Location + "/clusters/test-cluster":
+			_ = json.NewEncoder(w).Encode(cluster)
+		case "/projects/p/zones":
+			token := r.URL.Query().Get("pageToken")
+			if token == "" {
+				api.listings.Add(1)
+			}
+			if api.fail.Load() {
+				http.Error(w, "zones unavailable", http.StatusInternalServerError)
+				return
+			}
+			pages := *api.pages.Load()
+			index, _ := strconv.Atoi(token)
+			list := &computev1.ZoneList{Items: pages[index]}
+			if index+1 < len(pages) {
+				list.NextPageToken = strconv.Itoa(index + 1)
+			}
+			_ = json.NewEncoder(w).Encode(list)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return api, newTestProvider(t, srv.URL, cluster.Location)
+}
+
+func TestResolveClusterZones_RegionalClusterUsesEveryUpZoneOfTheRegion(t *testing.T) {
+	api, p := newZonesAPI(t,
+		&containerv1.Cluster{Name: "test-cluster", Location: "europe-west4", Locations: []string{"europe-west4-a"}},
+		[]*computev1.Zone{
+			{Name: "europe-west4-c", Status: "UP"},
+			{Name: "europe-west4-b", Status: "DOWN"},
+			{Name: "europe-west4-a", Status: "UP"},
+			{Name: "europe-west40-a", Status: "UP"},
+			{Name: "us-central1-a", Status: "UP"},
+		})
+
+	zones, err := p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-c"}, zones)
+
+	zones, err = p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-c"}, zones)
+	require.Equal(t, int32(1), api.listings.Load(), "second call must hit cache")
+}
+
+func TestResolveClusterZones_RegionalClusterWithoutNodeLocations(t *testing.T) {
+	_, p := newZonesAPI(t,
+		&containerv1.Cluster{Name: "test-cluster", Location: "europe-west4"},
+		[]*computev1.Zone{
+			{Name: "europe-west4-b", Status: "UP"},
+			{Name: "europe-west4-a", Status: "UP"},
+			{Name: "europe-west4-c", Status: "DOWN"},
+		})
+
+	zones, err := p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-b"}, zones)
+}
+
+func TestResolveClusterZones_RegionalClusterReadsEveryPageOfTheListing(t *testing.T) {
+	api, p := newZonesAPI(t,
+		&containerv1.Cluster{Name: "test-cluster", Location: "europe-west4", Locations: []string{"europe-west4-a"}},
+		upZones("us-central1-a", "europe-west4-c"),
+		upZones("us-central1-b"),
+		upZones("europe-west4-b", "europe-west4-a"))
+
+	zones, err := p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-b", "europe-west4-c"}, zones)
+	require.Equal(t, int32(1), api.listings.Load())
+}
+
+// A node location that is not UP may still hold nodes, whose offerings must not disappear.
+func TestResolveClusterZones_RegionalClusterKeepsNodeLocationsThatAreNotUp(t *testing.T) {
+	_, p := newZonesAPI(t,
+		&containerv1.Cluster{Name: "test-cluster", Location: "europe-west4", Locations: []string{"europe-west4-b"}},
+		[]*computev1.Zone{
+			{Name: "europe-west4-a", Status: "UP"},
+			{Name: "europe-west4-b", Status: "DOWN"},
+			{Name: "europe-west4-c", Status: "DOWN"},
+		})
+
+	zones, err := p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-b"}, zones)
+}
+
+func TestResolveClusterZones_RegionalClusterUsesAnAIZoneOnlyAsNodeLocation(t *testing.T) {
+	listed := upZones("europe-west4-a", "europe-west4-ai1a", "europe-west4-ai1b", "europe-west4-b")
+
+	_, p := newZonesAPI(t,
+		&containerv1.Cluster{Name: "test-cluster", Location: "europe-west4", Locations: []string{"europe-west4-a"}},
+		listed)
+	zones, err := p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-b"}, zones)
+
+	_, p = newZonesAPI(t,
+		&containerv1.Cluster{Name: "test-cluster", Location: "europe-west4", Locations: []string{"europe-west4-a", "europe-west4-ai1a"}},
+		listed)
+	zones, err = p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-ai1a", "europe-west4-b"}, zones)
+}
+
+func TestResolveClusterZones_RegionalClusterFailsWithoutAnySuccessfulListing(t *testing.T) {
+	api, p := newZonesAPI(t,
+		&containerv1.Cluster{Name: "test-cluster", Location: "europe-west4", Locations: []string{"europe-west4-a"}},
+		upZones("europe-west4-a", "europe-west4-c"))
+	api.fail.Store(true)
+
+	_, err := p.ResolveClusterZones(context.Background())
+	require.ErrorContains(t, err, "listing zones of region europe-west4")
+	_, cached := p.zoneCache.Get(zoneCacheKey)
+	require.False(t, cached, "a failure with nothing to serve must not be cached")
+}
+
+func TestResolveClusterZones_RegionalClusterKeepsThePreviousZonesWhenTheListingFails(t *testing.T) {
+	api, p := newZonesAPI(t,
+		&containerv1.Cluster{Name: "test-cluster", Location: "europe-west4", Locations: []string{"europe-west4-a"}},
+		upZones("europe-west4-a", "europe-west4-c"))
+
+	zones, err := p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-c"}, zones)
+
+	api.fail.Store(true)
+	p.zoneCache.Flush()
+	zones, err = p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-c"}, zones)
+
+	_, expiration, cached := p.zoneCache.GetWithExpiration(zoneCacheKey)
+	require.True(t, cached, "the previous zones must be cached so that a failing API is not asked on every call")
+	require.WithinDuration(t, time.Now().Add(staleZoneCacheExpiration), expiration, 5*time.Second,
+		"the previous zones must be cached for a short time only")
+	_, err = p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int32(2), api.listings.Load(), "a call within the short cache time must not list again")
+
+	recovered := [][]*computev1.Zone{upZones("europe-west4-a", "europe-west4-b")}
+	api.pages.Store(&recovered)
+	api.fail.Store(false)
+	p.zoneCache.Flush()
+	zones, err = p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-b"}, zones)
+
+	_, expiration, _ = p.zoneCache.GetWithExpiration(zoneCacheKey)
+	require.WithinDuration(t, time.Now().Add(zoneCacheExpiration), expiration, 5*time.Second)
+}
+
+func TestResolveClusterZones_ZonalClusterKeepsItsNodeLocations(t *testing.T) {
+	api, p := newZonesAPI(t,
+		&containerv1.Cluster{Name: "test-cluster", Location: "europe-west4-a", Locations: []string{"europe-west4-b", "europe-west4-a"}},
+		upZones("europe-west4-a", "europe-west4-b", "europe-west4-c"))
+
+	zones, err := p.ResolveClusterZones(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"europe-west4-a", "europe-west4-b"}, zones)
+	require.Zero(t, api.listings.Load(), "a zonal cluster with node locations must not list the region's zones")
 }
 
 func newTestProvider(t *testing.T, endpoint, nodeLocation string) *DefaultProvider {

@@ -398,24 +398,38 @@ Raise `sizeGiB` of the boot disk (`spec.disks[]` with `boot: true`) in the GCENo
 
 ## Zone mismatch errors
 
-Karpenter provisions nodes only in zones configured for your GKE cluster. If a NodePool's `topology.kubernetes.io/zone` requirement specifies zones outside the cluster's configured locations, provisioning fails with an error like:
+The zones Karpenter provisions nodes in depend on the kind of GKE cluster:
+
+- **Regional cluster**: every standard zone of the cluster's region that Compute Engine reports as `UP`, in addition to the cluster's node locations. The node locations only place the node pools GKE manages. Name the zones you want in the NodePool's `topology.kubernetes.io/zone` requirement; without it, Karpenter uses any of those zones. An AI zone (such as `europe-west4-ai1a`) is used only when it is one of the cluster's node locations.
+- **Zonal cluster**: only the cluster's node locations. A zonal cluster does not manage a VM in any other zone, and deletes its Node.
+
+If a NodePool's `topology.kubernetes.io/zone` requirement names only zones outside that set, provisioning fails with an error like:
 
 ```
-no zones match topology requirement "topology.kubernetes.io/zone"; requested zones europe-west4-b, configured GKE cluster locations europe-west4-a,europe-west4-c
+no zones match topology requirement "topology.kubernetes.io/zone"; requested zones europe-west4-b, zones available to the GKE cluster europe-west4-a,europe-west4-c
 ```
 
-Common cause:
+Common causes:
 
-- The NodePool requirement lists zones not in the cluster's node locations. Zonal clusters can use multiple node locations, but the requested zones must be configured on the cluster.
+- On a zonal cluster, the NodePool requirement lists zones not in the cluster's node locations. Zonal clusters can use multiple node locations, but the requested zones must be configured on the cluster.
+- On a regional cluster, the requested zones are in another region, Compute Engine does not report them as `UP`, or they are AI zones that are not among the cluster's node locations.
 
 To resolve:
 
-1. Check your cluster's configured node locations:
+1. Check whether the cluster is regional (`location` is a region) or zonal (`location` is a zone), and its node locations:
 
    ```sh
    gcloud container clusters describe CLUSTER_NAME \
      --location=CLUSTER_LOCATION \
-     --format="value(locations)"
+     --format="value(location,locations)"
    ```
 
-2. Update the NodePool `topology.kubernetes.io/zone` requirement to match available zones, or remove the requirement to let Karpenter use any configured cluster zone.
+2. For a regional cluster, list the zones of its region and their status:
+
+   ```sh
+   gcloud compute zones list --filter="region:REGION" --format="table(name,status)"
+   ```
+
+3. Update the NodePool `topology.kubernetes.io/zone` requirement to match available zones, or remove the requirement to let Karpenter use any of them.
+
+A zone can also lack a machine type: an instance type has offerings only in the zones where Compute Engine offers it, so a NodePool restricted to such a zone does not use that instance type.

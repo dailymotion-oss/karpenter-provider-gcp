@@ -1141,7 +1141,7 @@ func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.Node
 
 	// If no zones remain after applying requirements, fail fast.
 	if len(zones) == 0 {
-		return "", fmt.Errorf("no zones match topology requirement %q; requested zones %s, configured GKE cluster locations %s",
+		return "", fmt.Errorf("no zones match topology requirement %q; requested zones %s, zones available to the GKE cluster %s",
 			corev1.LabelTopologyZone, strings.Join(requestedZones(reqs), ","), strings.Join(configuredZones, ","))
 	}
 
@@ -1157,7 +1157,7 @@ func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.Node
 			fmt.Errorf("all zones exhausted for instance type %s", instanceType.Name))
 	}
 
-	// A cluster location can lack this machine type, in which case it has no offering there.
+	// A zone can lack this machine type, in which case it has no offering there.
 	zones = lo.Filter(zones, func(z string, _ int) bool {
 		return hasOffering(instanceType.Offerings, z, capacityType)
 	})
