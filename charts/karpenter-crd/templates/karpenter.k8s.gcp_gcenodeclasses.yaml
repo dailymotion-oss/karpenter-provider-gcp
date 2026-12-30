@@ -877,6 +877,41 @@ spec:
                 x-kubernetes-validations:
                 - message: preemptionNoticeDuration must not exceed 120s
                   rule: duration(self) <= duration('120s')
+              reservationSelectorTerms:
+                description: |-
+                  ReservationSelectorTerms selects the Compute Engine reservations nodes of this class may
+                  consume through the "reserved" capacity type. The terms are ORed; the fields of one term
+                  are ANDed. Only specific (single-project or shared) reservations of on-demand VMs in the
+                  cluster's region are considered. Requires the ReservedCapacity feature gate; ignored otherwise.
+                  When set, on-demand nodes of this class are launched with reservation affinity NO_RESERVATION,
+                  so a reservation is only ever consumed through a "reserved" offering.
+                items:
+                  description: |-
+                    ReservationSelectorTerm selects Compute Engine reservations. A reservation matches the term
+                    when it matches every field the term sets.
+                  properties:
+                    name:
+                      description: Name is the name of the reservation.
+                      pattern: ^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$
+                      type: string
+                    project:
+                      description: |-
+                        Project is the ID of the project that owns the reservation. It defaults to the cluster's
+                        project. Set it to select a reservation another project shares with the cluster's project;
+                        the controller then needs compute.reservations.list in that project.
+                      pattern: ^[a-z]([-a-z0-9.:]{4,61}[a-z0-9])$
+                      type: string
+                    zone:
+                      description: Zone restricts the term to reservations of one
+                        zone, for example "europe-west4-c".
+                      pattern: ^[a-z]+-[a-z]+[0-9]+-[a-z]$
+                      type: string
+                  type: object
+                  x-kubernetes-validations:
+                  - message: expected at least one of name, project or zone
+                    rule: has(self.name) || has(self.project) || has(self.zone)
+                maxItems: 30
+                type: array
               resourceManagerTags:
                 additionalProperties:
                   description: |-
@@ -1058,8 +1093,6 @@ spec:
                   Image contains the current image that are available to the
                   cluster under the Image selectors.
                 items:
-                  description: Image contains resolved image selector values utilized
-                    for node launch
                   properties:
                     kubernetesVersion:
                       description: |-
@@ -1106,6 +1139,86 @@ spec:
                   required:
                   - requirements
                   - sourceImage
+                  type: object
+                type: array
+              reservations:
+                description: |-
+                  Reservations contains the Compute Engine reservations selected by
+                  spec.reservationSelectorTerms. Consumption counts are not reported here: they change with
+                  every launch and are tracked in memory.
+                items:
+                  description: |-
+                    Image contains resolved image selector values utilized for node launch
+                    Reservation is a Compute Engine specific reservation resolved for a GCENodeClass, with the
+                    properties a VM must match to consume it.
+                  properties:
+                    guestAccelerators:
+                      description: GuestAccelerators are the accelerators attached
+                        to each reserved VM.
+                      items:
+                        description: ReservationAccelerator is an accelerator type
+                          and count of a reserved VM.
+                        properties:
+                          count:
+                            description: Count is the number of accelerators of this
+                              type.
+                            format: int32
+                            minimum: 1
+                            type: integer
+                          type:
+                            description: Type is the accelerator type, for example
+                              "nvidia-l4".
+                            type: string
+                        required:
+                        - count
+                        - type
+                        type: object
+                      type: array
+                    id:
+                      description: |-
+                        ID is the unique numeric identifier of the reservation. It is the value of the
+                        karpenter.k8s.gcp/reservation-id label on nodes launched into the reservation.
+                      pattern: ^[0-9]+$
+                      type: string
+                    localSsdCount:
+                      description: LocalSSDCount is the number of local SSD disks
+                        attached to each reserved VM.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    machineType:
+                      description: MachineType is the machine type the reservation
+                        holds.
+                      type: string
+                    minCpuPlatform:
+                      description: MinCPUPlatform is the minimum CPU platform of the
+                        reserved VMs, when the reservation sets one.
+                      type: string
+                    name:
+                      description: Name is the name of the reservation.
+                      type: string
+                    project:
+                      description: Project is the ID of the project that owns the
+                        reservation.
+                      type: string
+                    specificReservationRequired:
+                      description: |-
+                        SpecificReservationRequired reports whether only VMs that target the reservation by name
+                        consume it. When false, any matching VM with the default reservation affinity also does.
+                      type: boolean
+                    status:
+                      description: Status is the status Compute Engine reported for
+                        the reservation, for example READY.
+                      type: string
+                    zone:
+                      description: Zone is the zone of the reservation.
+                      type: string
+                  required:
+                  - id
+                  - machineType
+                  - name
+                  - project
+                  - zone
                   type: object
                 type: array
               subnetRanges:

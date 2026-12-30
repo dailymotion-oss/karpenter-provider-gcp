@@ -115,8 +115,10 @@ controller:
     # When enabled, Karpenter replaces nodes that fail GKE Node Problem Detector health conditions.
     # Repairs respect disruption budgets and replacement capacity, but skip draining unhealthy nodes.
     nodeRepair: false
-    # -- reservedCapacity enables scheduling to reserved/committed GCP capacity.
-    # Disabled: the GCP provider does not yet implement GCE reservation support (#239).
+    # -- reservedCapacity enables the "reserved" capacity type for Compute Engine reservations.
+    # When enabled, a GCENodeClass with spec.reservationSelectorTerms launches into the selected
+    # reservations first and falls back to the other capacity types its NodePool allows once they
+    # are full. The controller then needs the compute.reservations.list permission.
     reservedCapacity: false
     # -- capacityBuffer is ALPHA and is disabled by default.
     # Setting this to true enables CapacityBuffer support for pre-provisioning spare capacity.

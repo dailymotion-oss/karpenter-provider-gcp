@@ -35,6 +35,7 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/gke"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/imagefamily"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/reservation"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/subnet"
 )
 
@@ -47,13 +48,16 @@ type Controller struct {
 
 	image       *Image
 	subnetRange *SubnetRange
+	reservation *Reservation
 }
 
-func NewController(kubeClient client.Client, imageProvider imagefamily.Provider, gkeProvider gke.Provider, subnetProvider subnet.Provider) *Controller {
+func NewController(kubeClient client.Client, imageProvider imagefamily.Provider, gkeProvider gke.Provider, subnetProvider subnet.Provider,
+	reservationProvider reservation.Provider, projectID string) *Controller {
 	return &Controller{
 		kubeClient:  kubeClient,
 		image:       &Image{imageProvider: imageProvider},
 		subnetRange: &SubnetRange{gkeProvider: gkeProvider, subnetProvider: subnetProvider},
+		reservation: &Reservation{reservationProvider: reservationProvider, projectID: projectID},
 	}
 }
 
@@ -78,6 +82,7 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClass *v1alpha1.GCENodeC
 	for _, reconciler := range []nodeClassStatusReconciler{
 		c.image,
 		c.subnetRange,
+		c.reservation,
 	} {
 		res, err := reconciler.Reconcile(ctx, nodeClass)
 		errs = multierr.Append(errs, err)

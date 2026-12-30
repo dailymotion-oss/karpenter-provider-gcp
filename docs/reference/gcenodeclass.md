@@ -207,6 +207,7 @@ _Appears in:_
 | `serviceAccount` _string_ | ServiceAccount is the GCP IAM service account email to assign to the instance |  | Pattern: `^[^@]+@(developer\.gserviceaccount\.com\|[^@]+\.iam\.gserviceaccount\.com)$` <br />Optional: \{\} <br /> |
 | `disks` _[Disk](#disk) array_ | Disk defines the disks to attach to the provisioned instance. |  | MaxItems: 10 <br />Optional: \{\} <br /> |
 | `imageSelectorTerms` _[ImageSelectorTerm](#imageselectorterm) array_ | ImageSelectorTerms is a list of or image selector terms. The terms are ORed. |  | MaxItems: 30 <br />MinItems: 1 <br />Required: \{\} <br /> |
+| `reservationSelectorTerms` _[ReservationSelectorTerm](#reservationselectorterm) array_ | ReservationSelectorTerms selects the Compute Engine reservations nodes of this class may<br />consume through the "reserved" capacity type. The terms are ORed; the fields of one term<br />are ANDed. Only specific (single-project or shared) reservations of on-demand VMs in the<br />cluster's region are considered. Requires the ReservedCapacity feature gate; ignored otherwise.<br />When set, on-demand nodes of this class are launched with reservation affinity NO_RESERVATION,<br />so a reservation is only ever consumed through a "reserved" offering. |  | MaxItems: 30 <br />Optional: \{\} <br /> |
 | `imageFamily` _string_ | ImageFamily dictates the instance template used when generating launch templates.<br />If no ImageSelectorTerms alias is specified, this field is required. |  | Enum: [Ubuntu ContainerOptimizedOS] <br />Optional: \{\} <br /> |
 | `subnetRangeName` _string_ | SubnetRangeName is the name of the subnetwork secondary IPv4 range from which<br />to allocate pod IP addresses (alias IPs for pods). When set, only this range is<br />considered. Mutually exclusive with subnetRangeNames. If neither field is set,<br />the cluster's default and additional pod ranges on its primary subnetwork are used.<br />Deprecated: use SubnetRangeNames with a single entry instead. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[a-z]([-a-z0-9]\{0,61\}[a-z0-9])?$` <br />Optional: \{\} <br /> |
 | `subnetRangeNames` _string array_ | SubnetRangeNames is a list of subnetwork secondary IPv4 range names from which<br />to allocate pod IP addresses (alias IPs for pods). When more than one name is<br />listed, the provider prefers the range with the most Compute-reported free IPv4 addresses<br />at launch. Mutually exclusive with subnetRangeName. When set, this list replaces<br />the cluster defaults completely. If neither field is set, the cluster's default<br />and additional pod ranges on its primary subnetwork are used. |  | MaxItems: 16 <br />MinItems: 1 <br />items:MaxLength: 63 <br />items:MinLength: 1 <br />items:Pattern: `^[a-z]([-a-z0-9]\{0,61\}[a-z0-9])?$` <br />Optional: \{\} <br /> |
@@ -245,6 +246,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `images` _[Image](#image) array_ | Image contains the current image that are available to the<br />cluster under the Image selectors. |  | Optional: \{\} <br /> |
 | `subnetRanges` _[SubnetRangeStatus](#subnetrangestatus) array_ | SubnetRanges contains the pod secondary IPv4 ranges considered for launch<br />and their Compute-reported free IPv4 address counts when known. |  | Optional: \{\} <br /> |
+| `reservations` _[Reservation](#reservation) array_ | Reservations contains the Compute Engine reservations selected by<br />spec.reservationSelectorTerms. Consumption counts are not reported here: they change with<br />every launch and are tracked in memory. |  | Optional: \{\} <br /> |
 | `conditions` _Condition array_ | Conditions contains signals for health and readiness |  | Optional: \{\} <br /> |
 
 
@@ -322,7 +324,7 @@ _Appears in:_
 
 
 
-Image contains resolved image selector values utilized for node launch
+
 
 
 
@@ -498,6 +500,69 @@ _Validation:_
 _Appears in:_
 - [GCENodeClassSpec](#gcenodeclassspec)
 
+
+
+#### Reservation
+
+
+
+Image contains resolved image selector values utilized for node launch
+Reservation is a Compute Engine specific reservation resolved for a GCENodeClass, with the
+properties a VM must match to consume it.
+
+
+
+_Appears in:_
+- [GCENodeClassStatus](#gcenodeclassstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `id` _string_ | ID is the unique numeric identifier of the reservation. It is the value of the<br />karpenter.k8s.gcp/reservation-id label on nodes launched into the reservation. |  | Pattern: `^[0-9]+$` <br />Required: \{\} <br /> |
+| `name` _string_ | Name is the name of the reservation. |  | Required: \{\} <br /> |
+| `project` _string_ | Project is the ID of the project that owns the reservation. |  | Required: \{\} <br /> |
+| `zone` _string_ | Zone is the zone of the reservation. |  | Required: \{\} <br /> |
+| `machineType` _string_ | MachineType is the machine type the reservation holds. |  | Required: \{\} <br /> |
+| `minCpuPlatform` _string_ | MinCPUPlatform is the minimum CPU platform of the reserved VMs, when the reservation sets one. |  | Optional: \{\} <br /> |
+| `localSsdCount` _integer_ | LocalSSDCount is the number of local SSD disks attached to each reserved VM. |  | Minimum: 0 <br />Optional: \{\} <br /> |
+| `guestAccelerators` _[ReservationAccelerator](#reservationaccelerator) array_ | GuestAccelerators are the accelerators attached to each reserved VM. |  | Optional: \{\} <br /> |
+| `specificReservationRequired` _boolean_ | SpecificReservationRequired reports whether only VMs that target the reservation by name<br />consume it. When false, any matching VM with the default reservation affinity also does. |  | Optional: \{\} <br /> |
+| `status` _string_ | Status is the status Compute Engine reported for the reservation, for example READY. |  | Optional: \{\} <br /> |
+
+
+#### ReservationAccelerator
+
+
+
+ReservationAccelerator is an accelerator type and count of a reserved VM.
+
+
+
+_Appears in:_
+- [Reservation](#reservation)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `type` _string_ | Type is the accelerator type, for example "nvidia-l4". |  | Required: \{\} <br /> |
+| `count` _integer_ | Count is the number of accelerators of this type. |  | Minimum: 1 <br />Required: \{\} <br /> |
+
+
+#### ReservationSelectorTerm
+
+
+
+ReservationSelectorTerm selects Compute Engine reservations. A reservation matches the term
+when it matches every field the term sets.
+
+
+
+_Appears in:_
+- [GCENodeClassSpec](#gcenodeclassspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the name of the reservation. |  | Pattern: `^[a-z]([-a-z0-9]\{0,61\}[a-z0-9])?$` <br />Optional: \{\} <br /> |
+| `project` _string_ | Project is the ID of the project that owns the reservation. It defaults to the cluster's<br />project. Set it to select a reservation another project shares with the cluster's project;<br />the controller then needs compute.reservations.list in that project. |  | Pattern: `^[a-z]([-a-z0-9.:]\{4,61\}[a-z0-9])$` <br />Optional: \{\} <br /> |
+| `zone` _string_ | Zone restricts the term to reservations of one zone, for example "europe-west4-c". |  | Pattern: `^[a-z]+-[a-z]+[0-9]+-[a-z]$` <br />Optional: \{\} <br /> |
 
 
 #### ResourceManagerTagValue

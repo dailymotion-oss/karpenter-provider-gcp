@@ -39,6 +39,7 @@ func main() {
 		op.InstanceTypeProvider,
 		op.InstanceProvider,
 		op.InstanceTypeStore,
+		op.ReservationProvider,
 	)
 
 	lo.Must0(op.AddHealthzCheck("cloud-provider", gcpCloudProvider.LivenessProbe))
@@ -76,6 +77,7 @@ func main() {
 			op.GKEProvider,
 			op.SubnetProvider,
 			op.InstanceProvider,
+			op.ReservationProvider,
 		)...).
 		Start(ctx)
 }

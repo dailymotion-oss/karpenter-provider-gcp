@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	coreapis "sigs.k8s.io/karpenter/pkg/apis"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/disktype"
@@ -56,7 +57,12 @@ func init() {
 		LabelGKEGPUSharingStrategy,
 		LabelGKEMaxSharedClientsPerGPU,
 		LabelGKEGPUPartitionSize,
+		LabelReservationID,
 	)
+	// Core identifies a reservation through this label on reserved offerings and removes it,
+	// together with the reserved capacity type, when it checks a demoted NodeClaim for drift.
+	cloudprovider.ReservationIDLabel = LabelReservationID
+	cloudprovider.ReservedCapacityLabels.Insert(LabelReservationID)
 	karpv1.WellKnownLabels = karpv1.WellKnownLabels.Insert(disktype.AllLabels()...)
 }
 
@@ -150,24 +156,31 @@ var (
 	// Corresponds to GCENodeClass.spec.gpuPartitionConfig.
 	LabelGKEGPUPartitionSize = "cloud.google.com/gke-gpu-partition-size"
 
-	LabelNodeClass                           = apis.Group + "/gcenodeclass"
-	LabelTopologyZoneID                      = "topology.k8s.gcp/zone-id"
-	LabelInstanceFamily                      = apis.Group + "/instance-family"
-	LabelInstanceShape                       = apis.Group + "/instance-shape"
-	LabelInstanceGeneration                  = apis.Group + "/instance-generation"
-	LabelInstanceSize                        = apis.Group + "/instance-size"
-	LabelInstanceCPU                         = apis.Group + "/instance-cpu"
-	LabelInstanceMemory                      = apis.Group + "/instance-memory"
-	LabelInstanceBareMetal                   = apis.Group + "/instance-bare-metal"
-	LabelInstanceGPUName                     = apis.Group + "/instance-gpu-name"
-	LabelInstanceGPUManufacturer             = apis.Group + "/instance-gpu-manufacturer"
-	LabelInstanceGPUCount                    = apis.Group + "/instance-gpu-count"
-	LabelInstanceGPUMemory                   = apis.Group + "/instance-gpu-memory"
-	LabelInstanceLocalSsdCount               = apis.Group + "/instance-local-ssd-count"
+	LabelNodeClass               = apis.Group + "/gcenodeclass"
+	LabelTopologyZoneID          = "topology.k8s.gcp/zone-id"
+	LabelInstanceFamily          = apis.Group + "/instance-family"
+	LabelInstanceShape           = apis.Group + "/instance-shape"
+	LabelInstanceGeneration      = apis.Group + "/instance-generation"
+	LabelInstanceSize            = apis.Group + "/instance-size"
+	LabelInstanceCPU             = apis.Group + "/instance-cpu"
+	LabelInstanceMemory          = apis.Group + "/instance-memory"
+	LabelInstanceBareMetal       = apis.Group + "/instance-bare-metal"
+	LabelInstanceGPUName         = apis.Group + "/instance-gpu-name"
+	LabelInstanceGPUManufacturer = apis.Group + "/instance-gpu-manufacturer"
+	LabelInstanceGPUCount        = apis.Group + "/instance-gpu-count"
+	LabelInstanceGPUMemory       = apis.Group + "/instance-gpu-memory"
+	LabelInstanceLocalSsdCount   = apis.Group + "/instance-local-ssd-count"
+	// LabelReservationID carries the numeric ID of the Compute Engine reservation a reserved
+	// node consumes. It is core's cloudprovider.ReservationIDLabel for this provider.
+	LabelReservationID                       = apis.Group + "/reservation-id"
 	AnnotationGCENodeClassHash               = apis.Group + "/gcenodeclass-hash"
 	AnnotationClusterNameTaggedCompatability = apis.CompatibilityGroup + "/cluster-name-tagged"
 	AnnotationGCENodeClassHashVersion        = apis.Group + "/gcenodeclass-hash-version"
 	AnnotationInstanceTagged                 = apis.Group + "/tagged"
+	// AnnotationReservationProject records, on a reserved NodeClaim, the project that owns its
+	// reservation. Whether the reservation still exists is asked of that project, even when
+	// no node class selects from it any more.
+	AnnotationReservationProject = apis.Group + "/reservation-project"
 	// AnnotationKubeletEnrolledAt records, as RFC 3339 time, when the CSR controller
 	// approved the bootstrap kubelet client certificate of a launched NodeClaim. The
 	// node creation controller treats it as proof that the VM's kubelet authenticated.

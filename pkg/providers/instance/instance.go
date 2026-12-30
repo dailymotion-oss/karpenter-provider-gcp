@@ -57,6 +57,7 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instancetype"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/nodepooltemplate"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/reservation"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/subnet"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils/localssd"
@@ -107,6 +108,7 @@ type DefaultProvider struct {
 	nodePoolTemplateProvider nodepooltemplate.Provider
 	bootstrapProvider        bootstrap.Provider
 	unavailableOfferings     *unavailableofferings.UnavailableOfferings
+	reservationProvider      reservation.Provider
 
 	// In current implementation, instanceID == InstanceName
 	instanceCache *cache.Cache
@@ -128,6 +130,7 @@ func NewProvider(clusterName, clusterLocation, region, projectID, defaultService
 	nodePoolTemplateProvider nodepooltemplate.Provider,
 	bootstrapProvider bootstrap.Provider,
 	unavailableOfferings *unavailableofferings.UnavailableOfferings,
+	reservationProvider reservation.Provider,
 ) Provider {
 	return &DefaultProvider{
 		gkeProvider:              gkeProvider,
@@ -136,6 +139,7 @@ func NewProvider(clusterName, clusterLocation, region, projectID, defaultService
 		nodePoolTemplateProvider: nodePoolTemplateProvider,
 		bootstrapProvider:        bootstrapProvider,
 		unavailableOfferings:     unavailableOfferings,
+		reservationProvider:      reservationProvider,
 		instanceCache:            cache.New(instanceCacheExpiration, instanceCacheExpiration),
 		clusterName:              clusterName,
 		clusterLocation:          clusterLocation,
@@ -404,6 +408,47 @@ func (p *DefaultProvider) markInsufficientCapacity(ctx context.Context, instance
 	return newInsufficientCapacityError(instanceType, zone, capacityType, ttl, details)
 }
 
+// reservationUnavailableCode is the code reported for a launch Compute Engine refused
+// because of the targeted reservation rather than zonal capacity.
+const reservationUnavailableCode = "RESERVATION_UNAVAILABLE"
+
+// isReservationUnavailableError reports whether Compute Engine refused a launch because of
+// the reservation it targets. A full reservation, one whose properties the VM does not match
+// and one that no longer exists are all rejected on the reservationAffinity field:
+// "Invalid value for field 'resource.reservationAffinity': ... No available resources in
+// specified reservations [name]". The match ignores case: the wording is not a contract.
+func isReservationUnavailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "reservationaffinity") ||
+		strings.Contains(message, "specified reservation") ||
+		strings.Contains(message, "/reservations/")
+}
+
+// markReservationUnavailable reports the reservation as full until ttl elapses, and returns
+// the error that makes core delete the NodeClaim and schedule again, this time without the
+// reservation. A listing in the meantime does not make it available again. Other
+// reservations of the same machine type and zone, and the spot offerings, stay available.
+//
+// So do the on-demand offerings, unless the launch ran into a quota: a reserved VM counts
+// against the same regional quotas as an on-demand one, so the on-demand offerings are
+// marked exactly as an on-demand launch refused for quota marks them, and the fallback does
+// not retry into the same quota.
+func (p *DefaultProvider) markReservationUnavailable(ctx context.Context, instanceType *cloudprovider.InstanceType, zone string, reserved *v1alpha1.Reservation, details insufficientCapacityDetails, cause error) error {
+	if details.code == "" {
+		details.code = reservationUnavailableCode
+		details.message = cause.Error()
+	}
+	if isQuotaExceeded(details) {
+		_ = p.markQuotaExceeded(ctx, instanceType, zone, karpv1.CapacityTypeOnDemand, details)
+	}
+	ttl := insufficientCapacityBackoffTTL(ctx, details)
+	p.reservationProvider.MarkUnavailable(ctx, reserved.ID, details.message, ttl)
+	return newInsufficientCapacityError(instanceType.Name, zone, karpv1.CapacityTypeReserved+"("+reserved.Name+")", ttl, details)
+}
+
 // markQuotaExceeded marks the instance type unavailable in every zone it is offered in,
 // because GCE enforces compute quotas per region rather than per zone.
 func (p *DefaultProvider) markQuotaExceeded(ctx context.Context, instanceType *cloudprovider.InstanceType, zone, capacityType string, details insufficientCapacityDetails) error {
@@ -460,7 +505,7 @@ func lastPathSegment(value string) string {
 	return value
 }
 
-func (p *DefaultProvider) adoptExistingInstance(ctx context.Context, existingInstance *compute.Instance, capacityType string) *Instance {
+func (p *DefaultProvider) adoptExistingInstance(ctx context.Context, existingInstance *compute.Instance, capacityType, reservationID string) *Instance {
 	zone := lastPathSegment(existingInstance.Zone)
 	machineType := lastPathSegment(existingInstance.MachineType)
 
@@ -477,6 +522,9 @@ func (p *DefaultProvider) adoptExistingInstance(ctx context.Context, existingIns
 		Labels:       existingInstance.Labels,
 		Tags:         existingInstance.Labels,
 		Status:       existingInstance.Status,
+
+		CapacityReservationID:      reservationID,
+		CapacityReservationProject: reservationProject(existingInstance, reservationID, p.projectID),
 	}
 }
 
@@ -503,7 +551,8 @@ func (p *DefaultProvider) Adopt(ctx context.Context, nodeClaim *karpv1.NodeClaim
 	if err != nil || existing == nil {
 		return nil, err
 	}
-	return p.adoptExistingInstance(ctx, existing, resolveCapacityType(existing.Scheduling)), nil
+	capacityType, reservationID := resolveCapacityType(existing)
+	return p.adoptExistingInstance(ctx, existing, capacityType, reservationID), nil
 }
 
 func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceTypes []*cloudprovider.InstanceType) (*Instance, error) {
@@ -537,8 +586,18 @@ func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENod
 		return instance, err
 	}
 
+	// Core pins a NodeClaim it reserved capacity for to the reserved capacity type, so this
+	// fallback only runs for a NodeClaim that still allows another one.
+	if capacityType == karpv1.CapacityTypeReserved {
+		capacityType = p.unreservedCapacityType(nodeClaim, instanceTypes)
+		instance, errs, err = p.fallBack(ctx, nodeClass, nodeClaim, instanceTypes, requirements, capacityType, errs, &attemptedZones, freeIPs)
+		if err != nil || instance != nil {
+			return instance, err
+		}
+	}
+
 	if capacityType == karpv1.CapacityTypeSpot {
-		instance, errs, err = p.fallBackToOnDemand(ctx, nodeClass, nodeClaim, instanceTypes, requirements, errs, &attemptedZones, freeIPs)
+		instance, errs, err = p.fallBack(ctx, nodeClass, nodeClaim, instanceTypes, requirements, karpv1.CapacityTypeOnDemand, errs, &attemptedZones, freeIPs)
 		if err != nil || instance != nil {
 			return instance, err
 		}
@@ -565,17 +624,17 @@ func resolveLaunchInstanceTypes(nodeClass *v1alpha1.GCENodeClass, instanceTypes 
 	return instanceTypes, nil
 }
 
-// fallBackToOnDemand retries with on-demand when every spot attempt failed for lack of capacity and
-// the NodeClaim allows on-demand. Otherwise it returns spotErrs unchanged.
-func (p *DefaultProvider) fallBackToOnDemand(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceTypes []*cloudprovider.InstanceType, requirements scheduling.Requirements, spotErrs []error, attemptedZones *[]string, freeIPs map[string]int64) (*Instance, []error, error) {
-	if len(spotErrs) == 0 || !lo.EveryBy(spotErrs, cloudprovider.IsInsufficientCapacityError) ||
-		!hasAvailableOffering(nodeClaim, instanceTypes, karpv1.CapacityTypeOnDemand) {
-		return nil, spotErrs, nil
+// fallBack retries with capacityType when every earlier attempt failed for lack of capacity and
+// the NodeClaim allows capacityType. Otherwise it returns prevErrs unchanged.
+func (p *DefaultProvider) fallBack(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceTypes []*cloudprovider.InstanceType, requirements scheduling.Requirements, capacityType string, prevErrs []error, attemptedZones *[]string, freeIPs map[string]int64) (*Instance, []error, error) {
+	if len(prevErrs) == 0 || !lo.EveryBy(prevErrs, cloudprovider.IsInsufficientCapacityError) ||
+		!hasAvailableOffering(nodeClaim, instanceTypes, capacityType) {
+		return nil, prevErrs, nil
 	}
-	log.FromContext(ctx).Info("spot capacity unavailable for all instance types, falling back to on-demand", "nodeClaim", nodeClaim.Name)
-	requirements[karpv1.CapacityTypeLabelKey] = scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, karpv1.CapacityTypeOnDemand)
+	log.FromContext(ctx).Info("capacity unavailable for all instance types, falling back", "nodeClaim", nodeClaim.Name, "capacityType", capacityType)
+	requirements[karpv1.CapacityTypeLabelKey] = scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, capacityType)
 	instanceTypes = orderInstanceTypesByPrice(instanceTypes, requirements)
-	return p.createWithCapacityType(ctx, nodeClass, nodeClaim, instanceTypes, karpv1.CapacityTypeOnDemand, attemptedZones, freeIPs)
+	return p.createWithCapacityType(ctx, nodeClass, nodeClaim, instanceTypes, capacityType, attemptedZones, freeIPs)
 }
 
 // createWithCapacityType tries each instance type in order with the given capacity type. It returns
@@ -602,6 +661,7 @@ func (p *DefaultProvider) createWithCapacityType(ctx context.Context, nodeClass 
 			"zone", zone, "projectID", p.projectID, "region", p.region, "providerID", instance.Name, "providerID", instance.Name,
 			"Labels", instance.Labels, "Tags", instance.Tags, "Status", instance.Status)
 
+		resolvedCapacityType, reservationID := resolveCapacityType(instance)
 		created := &Instance{
 			InstanceID: instance.Name,
 			Name:       instance.Name,
@@ -613,10 +673,13 @@ func (p *DefaultProvider) createWithCapacityType(ctx context.Context, nodeClass 
 			ProjectID:    p.projectID,
 			ImageID:      resolveInstanceImage(instance),
 			CreationTime: time.Now(),
-			CapacityType: resolveCapacityType(instance.Scheduling),
+			CapacityType: resolvedCapacityType,
 			Tags:         instance.Labels,
 			Labels:       instance.Labels,
 			Status:       InstanceStatusProvisioning,
+
+			CapacityReservationID:      reservationID,
+			CapacityReservationProject: reservationProject(instance, reservationID, p.projectID),
 		}
 		created.KubeLabels = launchedKubeLabels(instance)
 		return created, nil, nil
@@ -640,7 +703,7 @@ func (p *DefaultProvider) tryCreateInstance(ctx context.Context, nodeClass *v1al
 		return nil, "", err
 	}
 
-	zone, err := p.selectZone(ctx, nodeClaim, instanceType, capacityType)
+	zone, err := p.selectLaunchZone(ctx, nodeClaim, instanceType, capacityType)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "failed to select zone for instance type", "instanceType", instanceType.Name)
 		return nil, "", &retryableError{err}
@@ -694,6 +757,13 @@ func (p *DefaultProvider) getOrCreateInstance(ctx context.Context, nodeClaim *ka
 }
 
 func (p *DefaultProvider) createInstanceWithPodRanges(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, instanceType *cloudprovider.InstanceType, sourceMetadata *compute.Metadata, clusterConfig *container.Cluster, zone, instanceName, capacityType string, mt *computepb.MachineType, ssdCount int, freeIPs map[string]int64, launch launchImage) (*compute.Instance, string, bool, error) {
+	var reserved *v1alpha1.Reservation
+	if capacityType == karpv1.CapacityTypeReserved {
+		var err error
+		if reserved, err = launchReservation(nodeClass, nodeClaim, instanceType, zone); err != nil {
+			return nil, "", true, err
+		}
+	}
 	rangeNames := rankPodRangeNames(resolvedPodRangeNames(nodeClass, clusterConfig), freeIPs)
 	discoveredRanges := len(nodeClass.PodSubnetRangeNames()) == 0
 	for i, rangeName := range rangeNames {
@@ -701,9 +771,13 @@ func (p *DefaultProvider) createInstanceWithPodRanges(ctx context.Context, nodeC
 		if err != nil {
 			return nil, "", false, fmt.Errorf("building instance %s: %w", instanceName, err)
 		}
+		p.applyReservationAffinity(ctx, instance, nodeClass, capacityType, reserved)
 
 		result, err := p.insertInstance(ctx, zone, rangeName, instance)
 		if err == nil {
+			if reserved != nil {
+				p.reservationProvider.MarkLaunched(reserved.ID)
+			}
 			return instance, zone, false, nil
 		}
 
@@ -719,6 +793,8 @@ func (p *DefaultProvider) createInstanceWithPodRanges(ctx context.Context, nodeC
 
 		retryable := true
 		switch {
+		case reserved != nil && !exhausted && (result.insufficientCapacity || isReservationUnavailableError(err)):
+			err = p.markReservationUnavailable(ctx, instanceType, zone, reserved, result.details, err)
 		case result.insufficientCapacity && isQuotaExceeded(result.details):
 			err = p.markQuotaExceeded(ctx, instanceType, zone, capacityType, result.details)
 		case result.insufficientCapacity:
@@ -791,13 +867,85 @@ func resolveInstanceImage(instance *compute.Instance) string {
 	return ""
 }
 
-// getCapacityType selects spot if both constraints are flexible and there is an
-// available offering.
+// getCapacityType selects a reservation with capacity left first: it is already paid for.
+// Otherwise it selects spot if both constraints are flexible and there is an available offering.
 func (p *DefaultProvider) getCapacityType(nodeClaim *karpv1.NodeClaim, instanceTypes []*cloudprovider.InstanceType) string {
+	if hasAvailableOffering(nodeClaim, instanceTypes, karpv1.CapacityTypeReserved) {
+		return karpv1.CapacityTypeReserved
+	}
+	return p.unreservedCapacityType(nodeClaim, instanceTypes)
+}
+
+func (p *DefaultProvider) unreservedCapacityType(nodeClaim *karpv1.NodeClaim, instanceTypes []*cloudprovider.InstanceType) string {
 	if hasAvailableOffering(nodeClaim, instanceTypes, karpv1.CapacityTypeSpot) {
 		return karpv1.CapacityTypeSpot
 	}
 	return karpv1.CapacityTypeOnDemand
+}
+
+// reservedOffering returns the reserved offering of instanceType the NodeClaim launches into,
+// restricted to zone unless it is empty: the one with the most capacity left among those the
+// NodeClaim's requirements allow, the lowest reservation ID breaking ties. It is nil when no
+// reservation has capacity left.
+func reservedOffering(nodeClaim *karpv1.NodeClaim, instanceType *cloudprovider.InstanceType, zone string) *cloudprovider.Offering {
+	requirements := scheduling.NewNodeSelectorRequirementsWithMinValues(nodeClaim.Spec.Requirements...)
+	requirements[karpv1.CapacityTypeLabelKey] = scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, karpv1.CapacityTypeReserved)
+	var best *cloudprovider.Offering
+	for _, offering := range instanceType.Offerings.Launchable().Compatible(requirements) {
+		if zone != "" && offering.Zone() != zone {
+			continue
+		}
+		if best == nil || offering.ReservationCapacity > best.ReservationCapacity ||
+			(offering.ReservationCapacity == best.ReservationCapacity && offering.ReservationID() < best.ReservationID()) {
+			best = offering
+		}
+	}
+	return best
+}
+
+// launchReservation returns the reservation a reserved launch of instanceType in zone targets.
+func launchReservation(nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim, instanceType *cloudprovider.InstanceType, zone string) (*v1alpha1.Reservation, error) {
+	offering := reservedOffering(nodeClaim, instanceType, zone)
+	if offering == nil {
+		return nil, cloudprovider.NewInsufficientCapacityError(
+			fmt.Errorf("instance type %s has no reservation with capacity left in zone %s", instanceType.Name, zone))
+	}
+	id := offering.ReservationID()
+	reserved, ok := lo.Find(nodeClass.Status.Reservations, func(r v1alpha1.Reservation) bool { return r.ID == id })
+	if !ok {
+		return nil, cloudprovider.NewInsufficientCapacityError(
+			fmt.Errorf("reservation %s is no longer selected by node class %s", id, nodeClass.Name))
+	}
+	return &reserved, nil
+}
+
+// applyReservationAffinity sets which reservations the VM may consume.
+//
+// A reserved launch targets its reservation by name, and records the reservation ID in an
+// instance label so the capacity type and reservation can be read back from the VM alone.
+//
+// An on-demand launch of a node class that selects reservations opts out of every
+// reservation. With Compute Engine's default (any matching reservation that does not require
+// a specific target) such a VM could silently take a slot the scheduler still counts as free
+// and would run as an on-demand node while consuming reserved capacity. Opting out keeps the
+// "reserved" offerings the only way into a reservation, so the scheduler's capacity
+// accounting, the node's capacity type and its price stay true.
+//
+// Every other launch keeps Compute Engine's default: spot VMs cannot consume reservations,
+// and a node class without reservation selector terms, or a controller without the
+// ReservedCapacity feature gate, behaves as it did before reservation support.
+func (p *DefaultProvider) applyReservationAffinity(ctx context.Context, instance *compute.Instance, nodeClass *v1alpha1.GCENodeClass, capacityType string, reserved *v1alpha1.Reservation) {
+	switch {
+	case reserved != nil:
+		instance.ReservationAffinity = &compute.ReservationAffinity{
+			ConsumeReservationType: reservation.AffinitySpecific,
+			Key:                    reservation.AffinityKey,
+			Values:                 []string{reservation.AffinityValue(*reserved, p.projectID)},
+		}
+		instance.Labels[reservation.InstanceLabelKey] = reserved.ID
+	case capacityType == karpv1.CapacityTypeOnDemand && len(nodeClass.Spec.ReservationSelectorTerms) > 0 && reservation.Enabled(ctx):
+		instance.ReservationAffinity = &compute.ReservationAffinity{ConsumeReservationType: reservation.AffinityNone}
+	}
 }
 
 // hasAvailableOffering reports whether the NodeClaim allows capacityType and any
@@ -809,7 +957,7 @@ func hasAvailableOffering(nodeClaim *karpv1.NodeClaim, instanceTypes []*cloudpro
 	}
 	requirements[karpv1.CapacityTypeLabelKey] = scheduling.NewRequirement(karpv1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, capacityType)
 	for _, instanceType := range instanceTypes {
-		for _, offering := range instanceType.Offerings.Available() {
+		for _, offering := range instanceType.Offerings.Launchable() {
 			if requirements.Compatible(offering.Requirements, scheduling.AllowUndefinedWellKnownLabels) == nil {
 				return true
 			}
@@ -823,11 +971,11 @@ func orderInstanceTypesByPrice(instanceTypes []*cloudprovider.InstanceType, requ
 	sort.Slice(instanceTypes, func(i, j int) bool {
 		iPrice := math.MaxFloat64
 		jPrice := math.MaxFloat64
-		if len(instanceTypes[i].Offerings.Available().Compatible(requirements)) > 0 {
-			iPrice = instanceTypes[i].Offerings.Available().Compatible(requirements).Cheapest().Price
+		if len(instanceTypes[i].Offerings.Launchable().Compatible(requirements)) > 0 {
+			iPrice = instanceTypes[i].Offerings.Launchable().Compatible(requirements).Cheapest().Price
 		}
-		if len(instanceTypes[j].Offerings.Available().Compatible(requirements)) > 0 {
-			jPrice = instanceTypes[j].Offerings.Available().Compatible(requirements).Cheapest().Price
+		if len(instanceTypes[j].Offerings.Launchable().Compatible(requirements)) > 0 {
+			jPrice = instanceTypes[j].Offerings.Launchable().Compatible(requirements).Cheapest().Price
 		}
 		if iPrice != jPrice {
 			return iPrice < jPrice
@@ -961,6 +1109,22 @@ func hasOffering(offerings cloudprovider.Offerings, zone, capacityType string) b
 		return o.Requirements.Get(corev1.LabelTopologyZone).Has(zone) &&
 			o.Requirements.Get(karpv1.CapacityTypeLabelKey).Has(capacityType)
 	})
+}
+
+// selectLaunchZone returns the zone to launch instanceType in: the zone of the reservation a
+// reserved launch targets, otherwise the zone selectZone picks.
+func (p *DefaultProvider) selectLaunchZone(ctx context.Context, nodeClaim *karpv1.NodeClaim,
+	instanceType *cloudprovider.InstanceType, capacityType string,
+) (string, error) {
+	if capacityType != karpv1.CapacityTypeReserved {
+		return p.selectZone(ctx, nodeClaim, instanceType, capacityType)
+	}
+	offering := reservedOffering(nodeClaim, instanceType, "")
+	if offering == nil {
+		return "", cloudprovider.NewInsufficientCapacityError(
+			fmt.Errorf("instance type %s has no reservation with capacity left", instanceType.Name))
+	}
+	return offering.Zone(), nil
 }
 
 func (p *DefaultProvider) selectZone(ctx context.Context, nodeClaim *karpv1.NodeClaim,
@@ -1836,11 +2000,31 @@ func parseCreationTime(ts string) time.Time {
 	return parsed
 }
 
-func resolveCapacityType(sched *compute.Scheduling) string {
-	if sched != nil && sched.ProvisioningModel == "SPOT" {
-		return karpv1.CapacityTypeSpot
+// resolveCapacityType returns the capacity type of a VM and, for a reserved one, the ID of
+// its reservation. A VM is reserved when it targets a specific reservation and carries the
+// reservation ID label a reserved launch sets; both are properties of the VM itself, so the
+// answer is the same after a controller restart, for an adopted VM, and once the
+// reservation no longer exists.
+func resolveCapacityType(inst *compute.Instance) (string, string) {
+	if inst.Scheduling != nil && inst.Scheduling.ProvisioningModel == "SPOT" {
+		return karpv1.CapacityTypeSpot, ""
 	}
-	return karpv1.CapacityTypeOnDemand
+	if id := inst.Labels[reservation.InstanceLabelKey]; id != "" && inst.ReservationAffinity != nil &&
+		inst.ReservationAffinity.ConsumeReservationType == reservation.AffinitySpecific {
+		return karpv1.CapacityTypeReserved, id
+	}
+	return karpv1.CapacityTypeOnDemand, ""
+}
+
+// reservationProject returns the project that owns the reservation of a reserved VM, read
+// from the reservation the VM targets: a shared reservation is targeted by its
+// project-qualified path, one of the cluster's project by its name. It is empty for a VM
+// that is not reserved or names no target.
+func reservationProject(inst *compute.Instance, reservationID, clusterProject string) string {
+	if reservationID == "" || len(inst.ReservationAffinity.Values) == 0 {
+		return ""
+	}
+	return reservation.AffinityProject(inst.ReservationAffinity.Values[0], clusterProject)
 }
 
 func (p *DefaultProvider) List(ctx context.Context) ([]*Instance, error) {
@@ -2001,6 +2185,7 @@ func (p *DefaultProvider) syncInstances(ctx context.Context) error {
 			}
 
 			for _, inst := range page.Items {
+				capacityType, reservationID := resolveCapacityType(inst)
 				instance := &Instance{
 					InstanceID:   inst.Name,
 					Name:         inst.Name,
@@ -2009,10 +2194,13 @@ func (p *DefaultProvider) syncInstances(ctx context.Context) error {
 					ProjectID:    p.projectID,
 					ImageID:      resolveInstanceImage(inst),
 					CreationTime: parseCreationTime(inst.CreationTimestamp),
-					CapacityType: resolveCapacityType(inst.Scheduling),
+					CapacityType: capacityType,
 					Labels:       inst.Labels,
 					Tags:         inst.Labels,
 					Status:       inst.Status,
+
+					CapacityReservationID:      reservationID,
+					CapacityReservationProject: reservationProject(inst, reservationID, p.projectID),
 				}
 				instances = append(instances, instance)
 			}

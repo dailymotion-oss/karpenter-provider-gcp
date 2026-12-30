@@ -46,6 +46,7 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/imagefamily"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instance"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/instancetype"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/reservation"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils/localssd"
 )
@@ -66,6 +67,7 @@ type CloudProvider struct {
 	instanceTypeProvider instancetype.Provider
 	instanceProvider     instance.Provider
 	instanceTypeStore    *nodeoverlay.InstanceTypeStore
+	reservationProvider  reservation.Provider
 }
 
 func New(kubeClient client.Client,
@@ -73,6 +75,7 @@ func New(kubeClient client.Client,
 	instanceTypeProvider instancetype.Provider,
 	instanceProvider instance.Provider,
 	store *nodeoverlay.InstanceTypeStore,
+	reservationProvider reservation.Provider,
 ) *CloudProvider {
 	return &CloudProvider{
 		kubeClient:           kubeClient,
@@ -80,6 +83,7 @@ func New(kubeClient client.Client,
 		instanceTypeProvider: instanceTypeProvider,
 		instanceProvider:     instanceProvider,
 		instanceTypeStore:    store,
+		reservationProvider:  reservationProvider,
 	}
 }
 
@@ -433,7 +437,10 @@ func (c *CloudProvider) IsDrifted(ctx context.Context, nodeClaim *karpv1.NodeCla
 		}
 		return "", client.IgnoreNotFound(fmt.Errorf("resolving node class, %w", err))
 	}
-	return c.isNodeClassDrifted(ctx, nodeClaim, nodePool, nodeClass), nil
+	if drifted := c.isNodeClassDrifted(ctx, nodeClaim, nodePool, nodeClass); drifted != "" {
+		return drifted, nil
+	}
+	return c.isReservationDrifted(ctx, nodeClaim, nodeClass)
 }
 
 // RepairPolicies preserves forceful replacement for supported unhealthy conditions.
@@ -530,6 +537,15 @@ func (c *CloudProvider) instanceToNodeClaim(i *instance.Instance, instanceType *
 	labels[corev1.LabelInstanceTypeStable] = i.Type
 	labels[corev1.LabelTopologyZone] = i.Location
 	labels[karpv1.CapacityTypeLabelKey] = i.CapacityType
+	// An instance type with a single reservation carries its ID as a single-valued
+	// requirement; only a VM launched into a reservation gets the label.
+	delete(labels, v1alpha1.LabelReservationID)
+	if i.CapacityType == karpv1.CapacityTypeReserved {
+		labels[v1alpha1.LabelReservationID] = i.CapacityReservationID
+		if i.CapacityReservationProject != "" {
+			annotations[v1alpha1.AnnotationReservationProject] = i.CapacityReservationProject
+		}
+	}
 
 	// Add node pool label if present
 	if v, ok := i.Labels[utils.SanitizeGCELabelValue(utils.LabelNodePoolKey)]; ok {

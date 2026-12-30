@@ -257,7 +257,7 @@ func TestCreateMatchesAdoptedCountOutsideFilteredCandidates(t *testing.T) {
 			t.Parallel()
 			inst := instanceWithSSDLabel("n2d-standard-8", tc.count)
 			inst.Name = "karpenter-claim"
-			provider := New(reproClient{nodeClass: nodeClass}, reproEvents{}, reproTypes{variants: []*karpcloudprovider.InstanceType{zero, two}}, existingInstanceProvider{inst: inst}, nil)
+			provider := New(reproClient{nodeClass: nodeClass}, reproEvents{}, reproTypes{variants: []*karpcloudprovider.InstanceType{zero, two}}, existingInstanceProvider{inst: inst}, nil, nil)
 			got, err := provider.Create(karpopts.ToContext(context.Background(), &karpopts.Options{}), claim)
 			if tc.wantError {
 				require.ErrorContains(t, err, "local SSD count")
@@ -309,7 +309,7 @@ func TestCreatePublishesBootDiskTooSmallEvent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			recorder := &capturingEvents{}
-			provider := New(reproClient{nodeClass: nodeClass}, recorder, reproTypes{variants: []*karpcloudprovider.InstanceType{it}}, failingInstanceProvider{err: tc.err}, nil)
+			provider := New(reproClient{nodeClass: nodeClass}, recorder, reproTypes{variants: []*karpcloudprovider.InstanceType{it}}, failingInstanceProvider{err: tc.err}, nil, nil)
 			_, err := provider.Create(karpopts.ToContext(context.Background(), &karpopts.Options{}), claim)
 			require.Error(t, err)
 			if !tc.wantEvent {

@@ -35,13 +35,16 @@ const (
 
 // Instance is an internal data structure for GCE instances
 type Instance struct {
-	CapacityReservationID string            `json:"capacityReservationId"`
-	CapacityType          string            `json:"capacityType"`
-	CreationTime          time.Time         `json:"creationTime"`
-	ImageID               string            `json:"imageId"`
-	InstanceID            string            `json:"instanceId"`
-	InstanceTemplate      string            `json:"instanceTemplate"`
-	Labels                map[string]string `json:"labels"`
+	CapacityReservationID string `json:"capacityReservationId"`
+	// CapacityReservationProject is the project that owns the reservation of a reserved VM,
+	// read from the reservation the VM targets. Empty when the VM does not say.
+	CapacityReservationProject string            `json:"capacityReservationProject,omitempty"`
+	CapacityType               string            `json:"capacityType"`
+	CreationTime               time.Time         `json:"creationTime"`
+	ImageID                    string            `json:"imageId"`
+	InstanceID                 string            `json:"instanceId"`
+	InstanceTemplate           string            `json:"instanceTemplate"`
+	Labels                     map[string]string `json:"labels"`
 	// KubeLabels is the kube-labels metadata item the VM was launched with, the
 	// labels a Node for this instance carries. Only Create sets it, from the
 	// instance it just built; it is nil for adopted and listed instances. No other

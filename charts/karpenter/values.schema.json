@@ -311,7 +311,7 @@
             },
             "reservedCapacity": {
               "type": "boolean",
-              "description": "Enable scheduling to reserved/committed GCP capacity. Disabled by default: GCE reservation support is not yet implemented (see #239).",
+              "description": "Enable the reserved capacity type for Compute Engine reservations selected by GCENodeClass spec.reservationSelectorTerms. Requires the compute.reservations.list permission.",
               "default": false
             },
             "capacityBuffer": {

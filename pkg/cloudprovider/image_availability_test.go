@@ -117,7 +117,7 @@ func TestGetInstanceTypesRequiresUsableImages(t *testing.T) {
 
 	names := func(nodeClass *v1alpha1.GCENodeClass) []string {
 		t.Helper()
-		provider := New(reproClient{nodeClass: nodeClass, nodePool: pool}, reproEvents{}, reproTypes{variants: catalog}, nil, nil)
+		provider := New(reproClient{nodeClass: nodeClass, nodePool: pool}, reproEvents{}, reproTypes{variants: catalog}, nil, nil, nil)
 		got, err := provider.GetInstanceTypes(karpopts.ToContext(context.Background(), &karpopts.Options{}), pool)
 		require.NoError(t, err)
 		require.Len(t, got, len(catalog), "running types must remain visible to core drift checks")
@@ -189,7 +189,7 @@ func TestGetInstanceTypesKeepsLocalSSDSchedulingFilter(t *testing.T) {
 		NodeClassRef: &karpv1.NodeClassReference{Group: "karpenter.k8s.gcp", Kind: "GCENodeClass", Name: "default"},
 	}}}}
 	nodeClass := imagesReadyNodeClass(imageWithRequirements(amd64COSImage, cpuImageRequirements("amd64")...))
-	provider := New(reproClient{nodeClass: nodeClass, nodePool: pool}, reproEvents{}, reproTypes{variants: catalog}, nil, nil)
+	provider := New(reproClient{nodeClass: nodeClass, nodePool: pool}, reproEvents{}, reproTypes{variants: catalog}, nil, nil, nil)
 
 	got, err := provider.GetInstanceTypes(karpopts.ToContext(context.Background(), &karpopts.Options{}), pool)
 	require.NoError(t, err)
@@ -253,7 +253,7 @@ func TestAdoptionWithUnreadyImagesPreservesNodeOverlay(t *testing.T) {
 			it.Offerings[0].Available = false
 			provider := New(kubeClient, reproEvents{}, reproTypes{variants: []*karpcloudprovider.InstanceType{it}}, adoptOnlyInstanceProvider{vm: &instance.Instance{
 				Name: "karpenter-claim", Type: it.Name, ProjectID: "test", Location: "us-central1-a",
-			}}, store)
+			}}, store, nil)
 			ctx := karpopts.ToContext(context.Background(), &karpopts.Options{FeatureGates: karpopts.FeatureGates{NodeOverlay: true}})
 			ctx = gcpoptions.ToContext(ctx, &gcpoptions.Options{VMMemoryOverheadPercent: 0.07})
 			clk := clock.RealClock{}
@@ -342,8 +342,8 @@ func TestCreateWithPartialImages(t *testing.T) {
 		}
 		unavailable := unavailableofferings.NewUnavailableOfferings()
 		instanceProvider := instance.NewProvider("cluster", "us-central1", "us-central1", "test", "node@test", "", service,
-			reproGKE{}, nil, reproTypes{variants: catalog}, reproTemplate{}, reproBootstrap{}, unavailable)
-		provider := New(reproClient{nodeClass: class}, reproEvents{}, reproTypes{variants: catalog}, instanceProvider, nil)
+			reproGKE{}, nil, reproTypes{variants: catalog}, reproTemplate{}, reproBootstrap{}, unavailable, nil)
+		provider := New(reproClient{nodeClass: class}, reproEvents{}, reproTypes{variants: catalog}, instanceProvider, nil, nil)
 
 		ctx := karpopts.ToContext(context.Background(), &karpopts.Options{})
 		ctx = gcpoptions.ToContext(ctx, &gcpoptions.Options{VMMemoryOverheadPercent: 0.07})

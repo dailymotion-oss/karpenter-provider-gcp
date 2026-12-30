@@ -50,6 +50,15 @@ type GCENodeClassSpec struct {
 	// +kubebuilder:validation:MaxItems:=30
 	// +required
 	ImageSelectorTerms []ImageSelectorTerm `json:"imageSelectorTerms" hash:"ignore"`
+	// ReservationSelectorTerms selects the Compute Engine reservations nodes of this class may
+	// consume through the "reserved" capacity type. The terms are ORed; the fields of one term
+	// are ANDed. Only specific (single-project or shared) reservations of on-demand VMs in the
+	// cluster's region are considered. Requires the ReservedCapacity feature gate; ignored otherwise.
+	// When set, on-demand nodes of this class are launched with reservation affinity NO_RESERVATION,
+	// so a reservation is only ever consumed through a "reserved" offering.
+	// +kubebuilder:validation:MaxItems:=30
+	// +optional
+	ReservationSelectorTerms []ReservationSelectorTerm `json:"reservationSelectorTerms,omitempty" hash:"ignore"`
 	// ImageFamily dictates the instance template used when generating launch templates.
 	// If no ImageSelectorTerms alias is specified, this field is required.
 	// +kubebuilder:validation:Enum:={Ubuntu,ContainerOptimizedOS}
@@ -286,6 +295,26 @@ type AdditionalNetworkInterface struct {
 	// Subnetwork is the subnetwork for this interface. Required.
 	// +kubebuilder:validation:MinLength=1
 	Subnetwork string `json:"subnetwork"`
+}
+
+// ReservationSelectorTerm selects Compute Engine reservations. A reservation matches the term
+// when it matches every field the term sets.
+// +kubebuilder:validation:XValidation:message="expected at least one of name, project or zone",rule="has(self.name) || has(self.project) || has(self.zone)"
+type ReservationSelectorTerm struct {
+	// Name is the name of the reservation.
+	// +kubebuilder:validation:Pattern:=`^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$`
+	// +optional
+	Name string `json:"name,omitempty"`
+	// Project is the ID of the project that owns the reservation. It defaults to the cluster's
+	// project. Set it to select a reservation another project shares with the cluster's project;
+	// the controller then needs compute.reservations.list in that project.
+	// +kubebuilder:validation:Pattern:=`^[a-z]([-a-z0-9.:]{4,61}[a-z0-9])$`
+	// +optional
+	Project string `json:"project,omitempty"`
+	// Zone restricts the term to reservations of one zone, for example "europe-west4-c".
+	// +kubebuilder:validation:Pattern:=`^[a-z]+-[a-z]+[0-9]+-[a-z]$`
+	// +optional
+	Zone string `json:"zone,omitempty"`
 }
 
 // ImageSelectorTerm defines selection logic for an image used by Karpenter to launch nodes.

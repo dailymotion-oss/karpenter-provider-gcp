@@ -869,7 +869,7 @@ func TestAdoptExistingInstance_PopulatesFieldsFromGCEInstance(t *testing.T) {
 		},
 	}
 
-	result := p.adoptExistingInstance(ctx, gceInstance, karpv1.CapacityTypeSpot)
+	result := p.adoptExistingInstance(ctx, gceInstance, karpv1.CapacityTypeSpot, "")
 
 	require.Equal(t, "karpenter-test-node", result.InstanceID)
 	require.Equal(t, "karpenter-test-node", result.Name)
@@ -905,7 +905,7 @@ func TestAdoptExistingInstance_UsesActualStatusNotProvisioning(t *testing.T) {
 				Status:            status,
 				CreationTimestamp: "2025-10-31T11:09:17Z",
 			}
-			result := p.adoptExistingInstance(ctx, gceInstance, karpv1.CapacityTypeOnDemand)
+			result := p.adoptExistingInstance(ctx, gceInstance, karpv1.CapacityTypeOnDemand, "")
 			require.Equal(t, status, result.Status)
 		})
 	}
@@ -2033,7 +2033,8 @@ func newFakeCreateProvider(t *testing.T, insertError func(instanceType, capacity
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			instanceType, capacityType := lastPathSegment(inst.MachineType), resolveCapacityType(inst.Scheduling)
+			instanceType := lastPathSegment(inst.MachineType)
+			capacityType, _ := resolveCapacityType(&inst)
 			mu.Lock()
 			inserts = append(inserts, instanceType+"/"+capacityType)
 			mu.Unlock()
@@ -3936,7 +3937,7 @@ func TestResolveInstanceImage_ReadBackInstanceUsesRecordedBootImage(t *testing.T
 	require.Equal(t, image, resolveInstanceImage(readBack))
 
 	p := &DefaultProvider{projectID: "my-project"}
-	adopted := p.adoptExistingInstance(context.Background(), readBack, karpv1.CapacityTypeSpot)
+	adopted := p.adoptExistingInstance(context.Background(), readBack, karpv1.CapacityTypeSpot, "")
 	require.Equal(t, image, adopted.ImageID)
 
 	require.Empty(t, resolveInstanceImage(&compute.Instance{Disks: []*compute.AttachedDisk{{Boot: true}}}))

@@ -32,6 +32,7 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/gcecustommachinetype"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/interruption"
 	nodeclaimgc "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodeclaim/garbagecollection"
+	nodeclaimreservation "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodeclaim/reservation"
 	nodeclasshash "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodeclass/hash"
 	nodeclassstatus "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodeclass/status"
 	nodeclasstermination "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodeclass/termination"
@@ -39,6 +40,7 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/nodepooltemplate"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/providers/instancetype"
 	controllerspricing "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/providers/pricing"
+	controllersreservation "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/providers/reservation"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/controllers/telemetry"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/operator/options"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/gke"
@@ -48,6 +50,7 @@ import (
 	providernodepooltemplate "github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/nodepooltemplate"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/pricing"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/reservation"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/subnet"
 )
 
@@ -67,9 +70,11 @@ func NewController(
 	gkeProvider gke.Provider,
 	subnetProvider subnet.Provider,
 	instanceProvider providerinstance.Provider,
+	reservationProvider reservation.Provider,
 ) []controller.Controller {
+	projectID := options.FromContext(ctx).ProjectID
 	controllers := []controller.Controller{
-		nodeclassstatus.NewController(kubeClient, imageProvider, gkeProvider, subnetProvider),
+		nodeclassstatus.NewController(kubeClient, imageProvider, gkeProvider, subnetProvider, reservationProvider, projectID),
 		nodepooltemplate.NewController(nodePoolTemplateProvider),
 		nodeclasstermination.NewController(kubeClient),
 		nodeclasshash.NewController(kubeClient),
@@ -78,7 +83,15 @@ func NewController(
 		controllerspricing.NewController(pricingProvider),
 		nodeclaimgc.NewController(kubeClient, cloudProvider),
 		gcecustommachinetype.NewController(kubeClient, authOptions, gkeProvider),
-		nodecreation.NewController(kubeClient, gkeProvider, recorder, options.FromContext(ctx).ProjectID),
+		nodecreation.NewController(kubeClient, gkeProvider, recorder, projectID),
+	}
+
+	// Without the gate nothing reads reservations, so nothing lists them either.
+	if reservation.Enabled(ctx) {
+		controllers = append(controllers,
+			controllersreservation.NewController(reservationProvider),
+			nodeclaimreservation.NewController(kubeClient, reservationProvider),
+		)
 	}
 
 	if options.FromContext(ctx).Interruption {

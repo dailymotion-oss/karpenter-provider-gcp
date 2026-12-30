@@ -45,6 +45,7 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/pricing"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/pricing/instanceprice"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/reservation"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/subnet"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/version"
 )
@@ -64,6 +65,7 @@ type Operator struct {
 	InstanceProvider          instance.Provider
 	GKEProvider               gke.Provider
 	SubnetProvider            subnet.Provider
+	ReservationProvider       reservation.Provider
 	AuthOptions               *auth.Credential
 }
 
@@ -145,7 +147,8 @@ func NewOperator(ctx context.Context, operator *operator.Operator) (context.Cont
 	}
 	subnetProvider := subnet.NewProvider(subnetClient, region, clock.RealClock{})
 
-	instanceTypeProvider := instancetype.NewDefaultProvider(ctx, &auth, pricingProvider, gkeProvider, unavailableOfferingsCache, operator.GetClient())
+	reservationProvider := reservation.NewDefaultProvider(computeService, projectID, region)
+	instanceTypeProvider := instancetype.NewDefaultProvider(ctx, &auth, pricingProvider, gkeProvider, unavailableOfferingsCache, operator.GetClient(), reservationProvider)
 	instanceProvider := instance.NewProvider(
 		options.FromContext(ctx).ClusterName,
 		options.FromContext(ctx).ClusterLocation,
@@ -160,6 +163,7 @@ func NewOperator(ctx context.Context, operator *operator.Operator) (context.Cont
 		nodeTemplateProvider,
 		bootstrap.NewDefaultProvider(nil),
 		unavailableOfferingsCache,
+		reservationProvider,
 	)
 
 	return ctx, &Operator{
@@ -172,6 +176,7 @@ func NewOperator(ctx context.Context, operator *operator.Operator) (context.Cont
 		InstanceProvider:          instanceProvider,
 		GKEProvider:               gkeProvider,
 		SubnetProvider:            subnetProvider,
+		ReservationProvider:       reservationProvider,
 		AuthOptions:               &auth,
 	}
 }

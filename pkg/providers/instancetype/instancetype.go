@@ -51,6 +51,7 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/gke"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/pricing"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/reservation"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils/localssd"
 )
 
@@ -59,6 +60,12 @@ const (
 	// Dynamic offerings are injected on each List call and are not stored here.
 	StaticInstanceTypesCacheTTL     = 30 * time.Hour
 	staticInstanceTypesCacheCleanup = time.Minute
+
+	// reservedPriceDivisor turns an on-demand price into the price of a reserved offering.
+	// A reservation is paid for whether or not a VM runs in it, so launching into one costs
+	// nothing more; the price only has to sort below spot while keeping the relative order
+	// of instance types. The AWS provider uses the same divisor.
+	reservedPriceDivisor = 10_000_000.0
 )
 
 // ZoneData contains information about a GCE zone and its availability
@@ -100,6 +107,9 @@ type DefaultProvider struct {
 	customMachineTypePrices map[string]customMachineTypePrice
 
 	unavailableOfferings *unavailableofferings.UnavailableOfferings
+	// reservationProvider reports how many VMs each reservation can still take. Nil when
+	// the provider is built without reservation support.
+	reservationProvider reservation.Provider
 
 	staticInstanceTypesCache   *cache.Cache
 	muStaticInstanceTypesCache sync.Mutex
@@ -118,7 +128,8 @@ type staticInstanceType struct {
 }
 
 func NewDefaultProvider(ctx context.Context, authOptions *auth.Credential, pricingProvider pricing.Provider,
-	gkeProvider gke.Provider, unavailableOfferingsCache *unavailableofferings.UnavailableOfferings, kubeClient client.Client) *DefaultProvider {
+	gkeProvider gke.Provider, unavailableOfferingsCache *unavailableofferings.UnavailableOfferings, kubeClient client.Client,
+	reservationProvider reservation.Provider) *DefaultProvider {
 	machineTypesClient, err := compute.NewMachineTypesRESTClient(ctx)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "failed to create default provider for node pool template")
@@ -133,6 +144,7 @@ func NewDefaultProvider(ctx context.Context, authOptions *auth.Credential, prici
 		staticInstanceTypesCache: cache.New(StaticInstanceTypesCacheTTL, staticInstanceTypesCacheCleanup),
 		instanceTypesOfferings:   make(map[string]sets.Set[string]),
 		unavailableOfferings:     unavailableOfferingsCache,
+		reservationProvider:      reservationProvider,
 		cm:                       pretty.NewChangeMonitor(),
 		instanceTypesSeqNum:      0,
 	}
@@ -174,7 +186,7 @@ func (p *DefaultProvider) List(ctx context.Context, nodeClass *v1alpha1.GCENodeC
 		return nil, err
 	}
 
-	return p.injectOfferings(ctx, staticInstanceTypes, zones, nodeClass.Status.Images), nil
+	return p.injectOfferings(ctx, staticInstanceTypes, zones, nodeClass), nil
 }
 
 func (p *DefaultProvider) getStaticInstanceTypes(ctx context.Context, nodeClass *v1alpha1.GCENodeClass) ([]staticInstanceType, error) {
@@ -240,17 +252,25 @@ func newStaticInstanceTypeVariants(ctx context.Context, mt *computepb.MachineTyp
 	return static, true
 }
 
-func (p *DefaultProvider) injectOfferings(ctx context.Context, staticInstanceTypes []staticInstanceType, zones []string, images []v1alpha1.Image) []*cloudprovider.InstanceType {
+func (p *DefaultProvider) injectOfferings(ctx context.Context, staticInstanceTypes []staticInstanceType, zones []string, nodeClass *v1alpha1.GCENodeClass) []*cloudprovider.InstanceType {
+	images := nodeClass.Status.Images
+	reservedCapacity := p.reservationProvider != nil && reservation.Enabled(ctx)
 	instanceTypes := []*cloudprovider.InstanceType{}
 	for _, cached := range staticInstanceTypes {
 		instanceType := cached.instanceType.Name
 		zoneData := p.buildZoneData(instanceType, zones)
 		offerings := p.createOfferings(ctx, cached.machineType, zoneData)
+		if reservedCapacity {
+			offerings = append(excludeFromReservations(offerings), p.createReservedOfferings(cached, zoneData, nodeClass)...)
+		}
 		if len(offerings) == 0 {
 			continue
 		}
 
 		requirements := computeRequirements(cached.machineType, offerings, p.authOptions.Region, cached.ssdCount, cached.gpuSharing, cached.gpuPartition)
+		if reservedCapacity {
+			requirements.Add(reservationIDRequirement(offerings))
+		}
 		static := cached.instanceType
 		if cached.densityAware != nil && usesDensityAwareReservation(images, requirements) {
 			static = cached.densityAware
@@ -335,6 +355,96 @@ func (p *DefaultProvider) createOfferings(_ context.Context, mt *computepb.Machi
 	}
 
 	return offerings
+}
+
+// excludeFromReservations marks spot and on-demand offerings as outside any reservation, the
+// requirement core expects on every offering that is not reserved: a NodeClaim core pinned to
+// reservation IDs must not match them.
+func excludeFromReservations(offerings []*cloudprovider.Offering) []*cloudprovider.Offering {
+	for _, offering := range offerings {
+		offering.Requirements.Add(scheduling.NewRequirement(cloudprovider.ReservationIDLabel, corev1.NodeSelectorOpDoesNotExist))
+	}
+	return offerings
+}
+
+// reservationIDRequirement is the instance type requirement for the reservations its
+// offerings can launch into.
+func reservationIDRequirement(offerings []*cloudprovider.Offering) *scheduling.Requirement {
+	ids := lo.FilterMap(offerings, func(o *cloudprovider.Offering, _ int) (string, bool) {
+		return o.ReservationID(), o.CapacityType() == karpv1.CapacityTypeReserved
+	})
+	if len(ids) == 0 {
+		return scheduling.NewRequirement(cloudprovider.ReservationIDLabel, corev1.NodeSelectorOpDoesNotExist)
+	}
+	return scheduling.NewRequirement(cloudprovider.ReservationIDLabel, corev1.NodeSelectorOpIn, ids...)
+}
+
+// createReservedOfferings returns one offering per reservation of the node class that a VM
+// of this instance type variant would consume. A full reservation keeps its offering, with
+// no capacity left, so core tells a full reservation from one that is gone. Spot VMs cannot
+// consume reservations, so a reservation never yields a spot offering.
+func (p *DefaultProvider) createReservedOfferings(cached staticInstanceType, zones []ZoneData, nodeClass *v1alpha1.GCENodeClass) []*cloudprovider.Offering {
+	instanceType := lo.FromPtr(cached.machineType.Name)
+	var offerings []*cloudprovider.Offering
+	for _, r := range nodeClass.Status.Reservations {
+		if !reservationMatches(r, cached.machineType, cached.ssdCount, nodeClass.Spec.MinCpuPlatform) {
+			continue
+		}
+		if !lo.ContainsBy(zones, func(zone ZoneData) bool { return zone.ID == r.Zone && zone.Available }) {
+			continue
+		}
+		price, ok := p.pricingProvider.OnDemandPrice(instanceType)
+		if custom, isCustom := p.customMachineTypePrices[instanceType]; isCustom {
+			price, ok = custom.onDemand, true
+		}
+		if !ok {
+			continue
+		}
+		offering := p.createOffering(r.Zone, karpv1.CapacityTypeReserved, price/reservedPriceDivisor, true)
+		offering.Requirements.Add(scheduling.NewRequirement(cloudprovider.ReservationIDLabel, corev1.NodeSelectorOpIn, r.ID))
+		offering.ReservationCapacity = p.reservationProvider.Available(r.ID)
+		offerings = append(offerings, offering)
+	}
+	return offerings
+}
+
+// reservationMatches reports whether a VM of the machine type, launched with ssdCount local
+// SSDs and the node class's minimum CPU platform, has the properties Compute Engine requires
+// to match before the VM can consume the reservation: machine type, minimum CPU platform,
+// local SSDs and accelerators.
+func reservationMatches(r v1alpha1.Reservation, mt *computepb.MachineType, ssdCount int, minCPUPlatform string) bool {
+	if r.Status != reservation.StatusReady || r.MachineType != mt.GetName() {
+		return false
+	}
+	if normalizeCPUPlatform(r.MinCPUPlatform) != normalizeCPUPlatform(minCPUPlatform) {
+		return false
+	}
+	// A machine type with bundled local SSDs always carries them, whether or not the
+	// reservation lists them.
+	bundled := mt.GetBundledLocalSsds() != nil
+	if int(r.LocalSSDCount) != ssdCount && (!bundled || r.LocalSSDCount != 0) {
+		return false
+	}
+	// The provider attaches no accelerator of its own: a VM has the ones its machine type includes.
+	accelerators := map[string]int32{}
+	for _, accelerator := range mt.GetAccelerators() {
+		if count := accelerator.GetGuestAcceleratorCount(); count > 0 {
+			accelerators[accelerator.GetGuestAcceleratorType()] += count
+		}
+	}
+	reserved := map[string]int32{}
+	for _, accelerator := range r.GuestAccelerators {
+		reserved[accelerator.Type] += accelerator.Count
+	}
+	return maps.Equal(accelerators, reserved)
+}
+
+// normalizeCPUPlatform maps the two spellings of "no minimum CPU platform" to one.
+func normalizeCPUPlatform(platform string) string {
+	if strings.EqualFold(platform, "automatic") {
+		return ""
+	}
+	return platform
 }
 
 func (p *DefaultProvider) createOffering(zone, capacityType string, price float64, available bool) *cloudprovider.Offering {

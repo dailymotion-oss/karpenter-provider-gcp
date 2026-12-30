@@ -25,6 +25,7 @@ includedPermissions:
   - compute.instanceTemplates.get
   - compute.instanceTemplates.list
   - compute.regions.get
+  - compute.reservations.list  # required when the ReservedCapacity feature gate is enabled; also in each project sharing a selected reservation
   - compute.subnetworks.get   # pod-range capacity, including Shared VPC host subnetworks
   - compute.subnetworks.use
   - compute.subnetworks.useExternalIp
