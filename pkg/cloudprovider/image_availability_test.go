@@ -202,7 +202,7 @@ type adoptOnlyInstanceProvider struct {
 	vm *instance.Instance
 }
 
-func (p adoptOnlyInstanceProvider) Adopt(context.Context, *karpv1.NodeClaim) (*instance.Instance, error) {
+func (p adoptOnlyInstanceProvider) Adopt(context.Context, *v1alpha1.GCENodeClass, *karpv1.NodeClaim) (*instance.Instance, error) {
 	return p.vm, nil
 }
 

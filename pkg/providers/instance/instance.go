@@ -93,7 +93,7 @@ type insufficientCapacityDetails struct {
 }
 
 type Provider interface {
-	Adopt(context.Context, *karpv1.NodeClaim) (*Instance, error)
+	Adopt(context.Context, *v1alpha1.GCENodeClass, *karpv1.NodeClaim) (*Instance, error)
 	Create(context.Context, *v1alpha1.GCENodeClass, *karpv1.NodeClaim, []*cloudprovider.InstanceType) (*Instance, error)
 	Get(context.Context, string) (*Instance, error)
 	List(context.Context) ([]*Instance, error)
@@ -109,6 +109,8 @@ type DefaultProvider struct {
 	bootstrapProvider        bootstrap.Provider
 	unavailableOfferings     *unavailableofferings.UnavailableOfferings
 	reservationProvider      reservation.Provider
+	// consumptionReadBackTimeout overrides defaultConsumptionReadBackTimeout when positive.
+	consumptionReadBackTimeout time.Duration
 
 	// In current implementation, instanceID == InstanceName
 	instanceCache *cache.Cache
@@ -412,6 +414,242 @@ func (p *DefaultProvider) markInsufficientCapacity(ctx context.Context, instance
 // because of the targeted reservation rather than zonal capacity.
 const reservationUnavailableCode = "RESERVATION_UNAVAILABLE"
 
+const (
+	// reservationNotTargetableCode is the code reported when Compute Engine refuses to let a
+	// reservation be targeted by name: a configuration error, not a lack of capacity.
+	reservationNotTargetableCode = "RESERVATION_NOT_TARGETABLE"
+	// reservationNotConsumedCode is the code reported when a VM launched for an automatically
+	// consumed reservation did not end up in a reservation the node class selects.
+	reservationNotConsumedCode = "RESERVATION_NOT_CONSUMED"
+	// reservationMismatchTTL is how long a reservation stays unavailable after a launch
+	// showed a configuration problem: the reservation cannot be targeted by name, or the VM
+	// went into a reservation the node class does not select. Neither resolves with time the
+	// way a stock-out does, so the backoff is much longer than the stock-out one. A VM that
+	// consumed nothing gets the stock-out backoff instead: another VM may simply have taken
+	// the last slot.
+	reservationMismatchTTL = 30 * time.Minute
+	// defaultConsumptionReadBackTimeout bounds how long one Create or Adopt call waits for
+	// Compute Engine to report which reservation a VM consumes. A call that runs out of time
+	// decides nothing: the VM stays pending and the next call reads it again.
+	defaultConsumptionReadBackTimeout = 30 * time.Second
+	consumptionReadBackInterval       = 2 * time.Second
+	// consumptionGracePeriod is how long after its creation a RUNNING VM may go without
+	// reporting a consumed reservation before it is taken to consume none. It is measured
+	// from the VM's creation timestamp, not from a poll, so retries converge on an answer.
+	consumptionGracePeriod = 2 * time.Minute
+	// consumptionGiveUpAfter is the age past which a VM that reports no consumed reservation
+	// is taken to consume none whatever its status, so that no VM stays pending forever.
+	consumptionGiveUpAfter = 10 * time.Minute
+)
+
+// errReservationUnsettled marks a VM that still carries the pending label because what it
+// consumes could not be established or recorded. It is not handed to core, and nothing is
+// launched in its place: the next Create or Adopt call settles it again.
+var errReservationUnsettled = errors.New("reservation of the instance is not settled")
+
+// isReservationNotTargetableError reports whether Compute Engine refused a launch because
+// the reservation it targets by name was not created with specificReservationRequired:
+// "Specified reservations [name] can not be targeted as specificReservationRequired is not
+// set." Such a reservation is only consumed with the ANY_RESERVATION affinity.
+func isReservationNotTargetableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "specificreservationrequired") ||
+		strings.Contains(message, "can not be targeted") ||
+		strings.Contains(message, "cannot be targeted")
+}
+
+// markReservationMisconfigured handles a reservation Compute Engine refuses to have targeted
+// by name. The launch path picks the affinity from status.reservations, so this only happens
+// when that status is wrong or stale. It is logged as the configuration error it is, and the
+// reservation is set aside for reservationMismatchTTL rather than retried at the stock-out
+// pace. The error returned is still an insufficient-capacity one: that is what lets the
+// NodeClaim fall back to the other capacity types instead of failing outright.
+func (p *DefaultProvider) markReservationMisconfigured(ctx context.Context, instanceType *cloudprovider.InstanceType, zone string, reserved *v1alpha1.Reservation, cause error) error {
+	message := fmt.Sprintf("configuration error, not a stock-out: reservation %s cannot be targeted by name because it was not created with specificReservationRequired, although the node class status says it was: %s", reserved.Name, cause)
+	log.FromContext(ctx).Error(cause, "reservation cannot be targeted by name; this is a configuration error, not insufficient capacity",
+		"reservation", reserved.Name, "reservation-id", reserved.ID, "instanceType", instanceType.Name, "zone", zone)
+	p.reservationProvider.MarkUnavailable(ctx, reserved.ID, message, reservationMismatchTTL)
+	return newInsufficientCapacityError(instanceType.Name, zone, karpv1.CapacityTypeReserved+"("+reserved.Name+")", reservationMismatchTTL,
+		insufficientCapacityDetails{code: reservationNotTargetableCode, message: message})
+}
+
+// consumedReservation returns the reservation Compute Engine reports the VM as consuming,
+// empty when it reports none.
+func consumedReservation(inst *compute.Instance) string {
+	if inst.ResourceStatus == nil || inst.ResourceStatus.ReservationConsumptionInfo == nil {
+		return ""
+	}
+	return inst.ResourceStatus.ReservationConsumptionInfo.ConsumedReservation
+}
+
+// consumesNoReservation reports whether a VM that reports no consumed reservation can be
+// taken to consume none, rather than not to have reported it yet. When Compute Engine fills
+// the field in is not documented, so only time tells: the VM is RUNNING (only a running VM
+// holds a slot) and was created consumptionGracePeriod ago, or it was created
+// consumptionGiveUpAfter ago whatever its status. A VM without a readable creation
+// timestamp, which Compute Engine always sets, counts as old.
+func consumesNoReservation(inst *compute.Instance) bool {
+	created, _ := time.Parse(time.RFC3339, inst.CreationTimestamp)
+	age := time.Since(created)
+	return (inst.Status == InstanceStatusRunning && age >= consumptionGracePeriod) || age >= consumptionGiveUpAfter
+}
+
+// readConsumedReservation reads the VM back until there is a definite answer: Compute Engine
+// reports the reservation the VM consumes, or the VM consumes none (consumesNoReservation;
+// the reservation returned is then empty). When the read-back timeout elapses first it
+// returns an error and nothing is known.
+func (p *DefaultProvider) readConsumedReservation(ctx context.Context, zone, name string) (*compute.Instance, string, error) {
+	deadline := time.Now().Add(lo.CoalesceOrEmpty(p.consumptionReadBackTimeout, defaultConsumptionReadBackTimeout))
+	for {
+		live, err := p.computeService.Instances.Get(p.projectID, zone, name).Context(ctx).Do()
+		if err != nil {
+			return nil, "", fmt.Errorf("reading back instance %s: %w", name, err)
+		}
+		if consumed := consumedReservation(live); consumed != "" || consumesNoReservation(live) {
+			return live, consumed, nil
+		}
+		if !time.Now().Before(deadline) {
+			return nil, "", fmt.Errorf("instance %s (status %s, created %s) does not report the reservation it consumes yet", name, live.Status, live.CreationTimestamp)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "", fmt.Errorf("reading back instance %s: %w", name, ctx.Err())
+		case <-time.After(consumptionReadBackInterval):
+		}
+	}
+}
+
+// settlePendingReservation decides what a VM launched with the ANY_RESERVATION affinity is,
+// from the reservation Compute Engine reports it as consuming. It does nothing for a VM that
+// does not carry reservation.PendingInstanceLabelKey.
+//
+// With that affinity Compute Engine picks any matching reservation, and silently creates an
+// on-demand VM when none has room. So the launch proves nothing, and only the read-back does:
+//
+//   - The VM consumes a reservation the node class selects: it is reserved. The ID and owner
+//     of that reservation, which need not be the one the launch was meant for, replace the
+//     pending label, so every later read of the VM (adoption, listing, a restarted
+//     controller) finds them on the VM itself. The slot is accounted to that reservation.
+//   - The VM definitely consumes nothing (consumesNoReservation), or a reservation the node
+//     class does not select: it is deleted, the reservation the launch was meant for is set
+//     aside, and an insufficient-capacity error sends the NodeClaim to its other capacity
+//     types. Keeping the VM is not an option: it is billed on demand while core holds it as
+//     reserved (free) capacity, its affinity cannot be changed while it runs, and it would
+//     slide into any matching reservation that frees up later, outside the scheduler's
+//     accounting. A reservation the node class does not select is refused for the same
+//     reason on-demand launches opt out of reservations.
+//
+// Anything else decides nothing: a read-back that fails or runs out of time before there is
+// a definite answer, a label or a delete that fails. The VM is left pending and the error,
+// which wraps errReservationUnsettled and is not an insufficient-capacity one, makes core
+// retry; the retried Create finds the VM and settles it again. So a controller that stops
+// between the launch and the read-back leaves no VM labelled reserved without proof, and a
+// slow Compute Engine costs retries, not the VM.
+//
+// insertDone is when the insert operation of the VM finished, zero when the VM comes from an
+// earlier attempt.
+func (p *DefaultProvider) settlePendingReservation(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, inst *compute.Instance, zone string, insertDone time.Time) error {
+	intendedID := inst.Labels[reservation.PendingInstanceLabelKey]
+	if intendedID == "" {
+		return nil
+	}
+	err := p.settleReservation(ctx, nodeClass, inst, zone, intendedID, insertDone)
+	if err != nil && !cloudprovider.IsInsufficientCapacityError(err) {
+		err = fmt.Errorf("%w: %w", errReservationUnsettled, err)
+		log.FromContext(ctx).Error(err, "instance stays pending until its reservation is settled", "instance", inst.Name, "zone", zone)
+	}
+	return err
+}
+
+func (p *DefaultProvider) settleReservation(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, inst *compute.Instance, zone, intendedID string, insertDone time.Time) error {
+	live, consumed, err := p.readConsumedReservation(ctx, zone, inst.Name)
+	if err != nil {
+		return err
+	}
+	reported := time.Now()
+	project, consumedZone, name, _ := reservation.ParseResourceName(consumed)
+	selected, ok := lo.Find(nodeClass.Status.Reservations, func(r v1alpha1.Reservation) bool {
+		return r.Name == name && r.Zone == consumedZone && r.Project == project
+	})
+	if !ok {
+		return p.rejectUnreservedInstance(ctx, nodeClass, inst, zone, intendedID, consumed)
+	}
+
+	labels := maps.Clone(live.Labels)
+	delete(labels, reservation.PendingInstanceLabelKey)
+	labels[reservation.InstanceLabelKey] = selected.ID
+	// A domain-scoped project ID is not a valid label value; its VMs fall back to the
+	// project in the consumed reservation Compute Engine reports.
+	if utils.SanitizeGCELabelValue(selected.Project) == selected.Project {
+		labels[reservation.InstanceProjectLabelKey] = selected.Project
+	}
+	op, err := p.computeService.Instances.SetLabels(p.projectID, zone, inst.Name, &compute.InstancesSetLabelsRequest{
+		Labels:           labels,
+		LabelFingerprint: live.LabelFingerprint,
+	}).Context(ctx).Do()
+	if err == nil {
+		err = p.waitOperationDone(ctx, zone, op.Name)
+	}
+	if err != nil {
+		return fmt.Errorf("recording reservation %s on instance %s: %w", selected.Name, inst.Name, err)
+	}
+	p.reservationProvider.MarkLaunched(selected.ID)
+	p.instanceCache.Delete(inst.Name)
+	inst.Labels = labels
+	inst.ResourceStatus = live.ResourceStatus
+	// How long Compute Engine takes to report the consumed reservation is not documented;
+	// this line is how it is measured. An upper bound: the VM is read every
+	// consumptionReadBackInterval.
+	timing := []any{"sinceCreation", reported.Sub(parseCreationTime(live.CreationTimestamp)).Round(time.Millisecond).String()}
+	if !insertDone.IsZero() {
+		timing = append(timing, "sinceInsertDone", reported.Sub(insertDone).Round(time.Millisecond).String())
+	}
+	log.FromContext(ctx).Info("instance consumes reservation", append([]any{"instance", inst.Name, "zone", zone,
+		"reservation", selected.Name, "reservation-id", selected.ID, "intended-reservation-id", intendedID}, timing...)...)
+	return nil
+}
+
+// rejectUnreservedInstance deletes a VM launched for an automatically consumed reservation
+// that did not end up in a reservation the node class selects, waits for it to be gone so
+// its name can be launched again, and returns the insufficient-capacity error for the
+// reservation the launch was meant for. That reservation is set aside first, so a delete
+// that fails cannot be followed by another launch into it; it is set aside for the stock-out
+// backoff when the VM consumed nothing, and for reservationMismatchTTL when it consumed a
+// reservation the node class does not select.
+func (p *DefaultProvider) rejectUnreservedInstance(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, inst *compute.Instance, zone, intendedID, consumed string) error {
+	intendedName := intendedID
+	if intended, ok := lo.Find(nodeClass.Status.Reservations, func(r v1alpha1.Reservation) bool { return r.ID == intendedID }); ok {
+		intendedName = intended.Name
+	}
+	message := "the VM matched no reservation with room and was created on demand, so it was deleted; " +
+		"the reservation is full, or its properties differ from the VMs of this node class"
+	if consumed != "" {
+		message = fmt.Sprintf("the VM consumed reservation %s, which the node class does not select, so it was deleted; "+
+			"select that reservation too, or give it properties the VMs of this node class do not match", consumed)
+	}
+	details := insufficientCapacityDetails{code: reservationNotConsumedCode, message: message}
+	ttl := reservationMismatchTTL
+	if consumed == "" {
+		ttl = insufficientCapacityBackoffTTL(ctx, details)
+	}
+	log.FromContext(ctx).Error(errors.New(message), "instance launched for an automatically consumed reservation is not in it",
+		"instance", inst.Name, "zone", zone, "reservation", intendedName, "reservation-id", intendedID, "consumed", consumed)
+	p.reservationProvider.MarkUnavailable(ctx, intendedID, message, ttl)
+
+	op, err := p.computeService.Instances.Delete(p.projectID, zone, inst.Name).Context(ctx).Do()
+	if err == nil {
+		err = p.waitOperationDone(ctx, zone, op.Name)
+	}
+	if err != nil && !isInstanceNotFoundError(err) {
+		return fmt.Errorf("deleting instance %s, which consumes no selected reservation: %w", inst.Name, err)
+	}
+	p.instanceCache.Delete(inst.Name)
+	return newInsufficientCapacityError(lastPathSegment(inst.MachineType), zone, karpv1.CapacityTypeReserved+"("+intendedName+")", ttl, details)
+}
+
 // isReservationUnavailableError reports whether Compute Engine refused a launch because of
 // the reservation it targets. A full reservation, one whose properties the VM does not match
 // and one that no longer exists are all rejected on the reservationAffinity field:
@@ -545,10 +783,14 @@ func launchedKubeLabels(inst *compute.Instance) map[string]string {
 }
 
 // Adopt looks up a VM from an earlier attempt without launching or resolving images.
-// A missing VM returns (nil, nil).
-func (p *DefaultProvider) Adopt(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*Instance, error) {
+// A missing VM returns (nil, nil). A VM whose reservation was never confirmed is settled
+// first, which deletes it and returns an insufficient-capacity error when it consumes none.
+func (p *DefaultProvider) Adopt(ctx context.Context, nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeClaim) (*Instance, error) {
 	existing, err := p.findInstanceByNodeClaim(ctx, nodeClaim)
 	if err != nil || existing == nil {
+		return nil, err
+	}
+	if err := p.settlePendingReservation(ctx, nodeClass, existing, lastPathSegment(existing.Zone), time.Time{}); err != nil {
 		return nil, err
 	}
 	capacityType, reservationID := resolveCapacityType(existing)
@@ -565,7 +807,12 @@ func (p *DefaultProvider) Create(ctx context.Context, nodeClass *v1alpha1.GCENod
 	launchInstanceTypes, rejectedConfigurable := instanceTypesForLaunch(nodeClaim, instanceTypes)
 
 	// Check for an instance in any zone before validating launch candidates so earlier attempts are adopted.
-	if existingInstance, err := p.Adopt(ctx, nodeClaim); err != nil {
+	if existingInstance, err := p.Adopt(ctx, nodeClass, nodeClaim); cloudprovider.IsInsufficientCapacityError(err) || errors.Is(err, errReservationUnsettled) {
+		// The VM of an earlier attempt consumed no reservation and was deleted: the offerings
+		// this call was given predate that, so the NodeClaim is scheduled again. Or the VM is
+		// still pending: it is neither adopted nor replaced, and this call is retried.
+		return nil, err
+	} else if err != nil {
 		log.FromContext(ctx).Error(err, "failed to check if instance exists in region", "nodeClaim", nodeClaim.Name)
 	} else if existingInstance != nil {
 		return existingInstance, nil
@@ -745,6 +992,9 @@ func (p *DefaultProvider) getOrCreateInstance(ctx context.Context, nodeClaim *ka
 				log.FromContext(ctx).Info("adopting instance from an earlier attempt instead of creating a duplicate in another zone",
 					"instanceName", instanceName, "existingZone", candidate, "selectedZone", zone)
 			}
+			if err := p.settlePendingReservation(ctx, nodeClass, existing, candidate, time.Time{}); err != nil {
+				return nil, "", cloudprovider.IsInsufficientCapacityError(err), err
+			}
 			return existing, candidate, false, nil
 		}
 	}
@@ -775,8 +1025,15 @@ func (p *DefaultProvider) createInstanceWithPodRanges(ctx context.Context, nodeC
 
 		result, err := p.insertInstance(ctx, zone, rangeName, instance)
 		if err == nil {
-			if reserved != nil {
+			switch {
+			case reserved == nil:
+			case reserved.SpecificReservationRequired:
 				p.reservationProvider.MarkLaunched(reserved.ID)
+			default:
+				// Compute Engine picked the reservation, if any: only the read-back tells.
+				if err := p.settlePendingReservation(ctx, nodeClass, instance, zone, time.Now()); err != nil {
+					return nil, "", cloudprovider.IsInsufficientCapacityError(err), err
+				}
 			}
 			return instance, zone, false, nil
 		}
@@ -793,6 +1050,8 @@ func (p *DefaultProvider) createInstanceWithPodRanges(ctx context.Context, nodeC
 
 		retryable := true
 		switch {
+		case reserved != nil && isReservationNotTargetableError(err):
+			err = p.markReservationMisconfigured(ctx, instanceType, zone, reserved, err)
 		case reserved != nil && !exhausted && (result.insufficientCapacity || isReservationUnavailableError(err)):
 			err = p.markReservationUnavailable(ctx, instanceType, zone, reserved, result.details, err)
 		case result.insufficientCapacity && isQuotaExceeded(result.details):
@@ -921,8 +1180,14 @@ func launchReservation(nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeC
 
 // applyReservationAffinity sets which reservations the VM may consume.
 //
-// A reserved launch targets its reservation by name, and records the reservation ID in an
-// instance label so the capacity type and reservation can be read back from the VM alone.
+// A reserved launch into a reservation created with specificReservationRequired targets it
+// by name, and records the reservation ID in an instance label so the capacity type and
+// reservation can be read back from the VM alone.
+//
+// Compute Engine refuses to have any other reservation targeted by name. A reserved launch
+// into one asks for any matching reservation instead, and Compute Engine picks it: the VM
+// only carries the pending label, until settlePendingReservation has read back what it
+// really consumed.
 //
 // An on-demand launch of a node class that selects reservations opts out of every
 // reservation. With Compute Engine's default (any matching reservation that does not require
@@ -936,13 +1201,16 @@ func launchReservation(nodeClass *v1alpha1.GCENodeClass, nodeClaim *karpv1.NodeC
 // ReservedCapacity feature gate, behaves as it did before reservation support.
 func (p *DefaultProvider) applyReservationAffinity(ctx context.Context, instance *compute.Instance, nodeClass *v1alpha1.GCENodeClass, capacityType string, reserved *v1alpha1.Reservation) {
 	switch {
-	case reserved != nil:
+	case reserved != nil && reserved.SpecificReservationRequired:
 		instance.ReservationAffinity = &compute.ReservationAffinity{
 			ConsumeReservationType: reservation.AffinitySpecific,
 			Key:                    reservation.AffinityKey,
 			Values:                 []string{reservation.AffinityValue(*reserved, p.projectID)},
 		}
 		instance.Labels[reservation.InstanceLabelKey] = reserved.ID
+	case reserved != nil:
+		instance.ReservationAffinity = &compute.ReservationAffinity{ConsumeReservationType: reservation.AffinityAny}
+		instance.Labels[reservation.PendingInstanceLabelKey] = reserved.ID
 	case capacityType == karpv1.CapacityTypeOnDemand && len(nodeClass.Spec.ReservationSelectorTerms) > 0 && reservation.Enabled(ctx):
 		instance.ReservationAffinity = &compute.ReservationAffinity{ConsumeReservationType: reservation.AffinityNone}
 	}
@@ -2001,30 +2269,42 @@ func parseCreationTime(ts string) time.Time {
 }
 
 // resolveCapacityType returns the capacity type of a VM and, for a reserved one, the ID of
-// its reservation. A VM is reserved when it targets a specific reservation and carries the
-// reservation ID label a reserved launch sets; both are properties of the VM itself, so the
-// answer is the same after a controller restart, for an adopted VM, and once the
-// reservation no longer exists.
+// its reservation. A VM is reserved when it carries the reservation ID label and may consume
+// a reservation: it targets a specific one, or it was launched for any matching one and the
+// label was written after reading back the reservation it consumed. Both are properties of
+// the VM itself, so the answer is the same after a controller restart, for an adopted VM,
+// and once the reservation no longer exists. A VM still carrying the pending label has no
+// reservation ID label and is not reserved.
 func resolveCapacityType(inst *compute.Instance) (string, string) {
 	if inst.Scheduling != nil && inst.Scheduling.ProvisioningModel == "SPOT" {
 		return karpv1.CapacityTypeSpot, ""
 	}
 	if id := inst.Labels[reservation.InstanceLabelKey]; id != "" && inst.ReservationAffinity != nil &&
-		inst.ReservationAffinity.ConsumeReservationType == reservation.AffinitySpecific {
+		(inst.ReservationAffinity.ConsumeReservationType == reservation.AffinitySpecific ||
+			inst.ReservationAffinity.ConsumeReservationType == reservation.AffinityAny) {
 		return karpv1.CapacityTypeReserved, id
 	}
 	return karpv1.CapacityTypeOnDemand, ""
 }
 
-// reservationProject returns the project that owns the reservation of a reserved VM, read
-// from the reservation the VM targets: a shared reservation is targeted by its
-// project-qualified path, one of the cluster's project by its name. It is empty for a VM
-// that is not reserved or names no target.
+// reservationProject returns the project that owns the reservation of a reserved VM. A VM
+// that targets its reservation says so in the target: a shared reservation is targeted by
+// its project-qualified path, one of the cluster's project by its name. A VM launched for
+// any matching reservation carries the project in a label, written with the reservation ID,
+// and otherwise in the consumed reservation Compute Engine reports. It is empty for a VM
+// that is not reserved or says none of these.
 func reservationProject(inst *compute.Instance, reservationID, clusterProject string) string {
-	if reservationID == "" || len(inst.ReservationAffinity.Values) == 0 {
+	if reservationID == "" {
 		return ""
 	}
-	return reservation.AffinityProject(inst.ReservationAffinity.Values[0], clusterProject)
+	if len(inst.ReservationAffinity.Values) > 0 {
+		return reservation.AffinityProject(inst.ReservationAffinity.Values[0], clusterProject)
+	}
+	if project := inst.Labels[reservation.InstanceProjectLabelKey]; project != "" {
+		return project
+	}
+	project, _, _, _ := reservation.ParseResourceName(consumedReservation(inst))
+	return project
 }
 
 func (p *DefaultProvider) List(ctx context.Context) ([]*Instance, error) {

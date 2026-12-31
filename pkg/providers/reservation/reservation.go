@@ -43,13 +43,25 @@ const (
 	StatusReady = "READY"
 	// AffinityKey is the reservationAffinity key that targets a reservation by name.
 	AffinityKey = "compute.googleapis.com/reservation-name"
-	// AffinitySpecific and AffinityNone are the consumeReservationType values the provider sets.
+	// AffinitySpecific, AffinityAny and AffinityNone are the consumeReservationType values the
+	// provider sets. Compute Engine only lets a reservation created with
+	// specificReservationRequired be targeted by name (AffinitySpecific); any other
+	// reservation is consumed through AffinityAny, where Compute Engine picks the reservation.
 	AffinitySpecific = "SPECIFIC_RESERVATION"
+	AffinityAny      = "ANY_RESERVATION"
 	AffinityNone     = "NO_RESERVATION"
 	// InstanceLabelKey is the Compute Engine instance label that records the ID of the
 	// reservation a VM was launched into, so the capacity type and reservation of a VM can be
 	// read back without the reservation API (and after the reservation is gone).
 	InstanceLabelKey = "karpenter-k8s-gcp-reservation-id"
+	// InstanceProjectLabelKey records the project that owns the reservation of a VM launched
+	// with AffinityAny, whose reservationAffinity names no reservation to read it from.
+	InstanceProjectLabelKey = "karpenter-k8s-gcp-reservation-project"
+	// PendingInstanceLabelKey marks a VM launched with AffinityAny until the reservation it
+	// really consumed has been read back. Its value is the ID of the reservation the launch
+	// was meant for. Such a VM is not reserved yet: InstanceLabelKey replaces this label once
+	// the consumption is confirmed, and the VM is deleted when it consumed nothing.
+	PendingInstanceLabelKey = "karpenter-k8s-gcp-reservation-pending"
 
 	shareTypeLocal             = "LOCAL"
 	warningUnreachable         = "UNREACHABLE"
@@ -345,6 +357,25 @@ func Projects(terms []v1alpha1.ReservationSelectorTerm, clusterProject string) [
 	}))
 	slices.Sort(projects)
 	return projects
+}
+
+// ParseResourceName splits the resource name or URL of a zonal reservation, as reported in
+// an instance's resourceStatus.reservationConsumptionInfo.consumedReservation
+// ("https://www.googleapis.com/compute/v1/projects/p/zones/z/reservations/name" or the same
+// from "projects/" on), into its project, zone and name. It reports false for anything else.
+func ParseResourceName(resource string) (project, zone, name string, ok bool) {
+	parts := strings.Split(resource, "/")
+	for i := 0; i+1 < len(parts); i++ {
+		switch parts[i] {
+		case "projects":
+			project = parts[i+1]
+		case "zones":
+			zone = parts[i+1]
+		case "reservations":
+			name = parts[i+1]
+		}
+	}
+	return project, zone, name, project != "" && zone != "" && name != ""
 }
 
 // AffinityProject returns the project that owns the reservation a reservationAffinity value

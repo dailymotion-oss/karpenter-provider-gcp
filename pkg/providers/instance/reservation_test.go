@@ -109,8 +109,16 @@ func reservedNodeClass(reservations ...v1alpha1.Reservation) *v1alpha1.GCENodeCl
 	return nodeClass
 }
 
+// testReservation is a reservation that must be targeted by name.
 func testReservation(id string) v1alpha1.Reservation {
-	return v1alpha1.Reservation{ID: id, Name: "gpu-" + id, Project: "test-project", Zone: "us-central1-a", MachineType: "n2-standard-4", Status: reservation.StatusReady}
+	return v1alpha1.Reservation{ID: id, Name: "gpu-" + id, Project: "test-project", Zone: "us-central1-a", MachineType: "n2-standard-4", Status: reservation.StatusReady, SpecificReservationRequired: true}
+}
+
+// autoConsumedReservation is a reservation Compute Engine refuses to have targeted by name.
+func autoConsumedReservation(id string) v1alpha1.Reservation {
+	r := testReservation(id)
+	r.SpecificReservationRequired = false
+	return r
 }
 
 func TestGetCapacityTypePrefersReservationWithCapacity(t *testing.T) {
@@ -164,6 +172,9 @@ func TestApplyReservationAffinity(t *testing.T) {
 	local := testReservation("100")
 	shared := testReservation("200")
 	shared.Project = "owner-project"
+	auto := autoConsumedReservation("300")
+	sharedAuto := autoConsumedReservation("400")
+	sharedAuto.Project = "owner-project"
 	selecting := reservedNodeClass(local)
 	tests := map[string]struct {
 		ctx          context.Context
@@ -172,7 +183,18 @@ func TestApplyReservationAffinity(t *testing.T) {
 		reserved     *v1alpha1.Reservation
 		want         *compute.ReservationAffinity
 		wantLabel    string
+		wantPending  string
 	}{
+		"automatically consumed reservation is not targeted by name": {
+			ctx: reservedCapacityContext(true), nodeClass: selecting, capacityType: karpv1.CapacityTypeReserved, reserved: &auto,
+			want:        &compute.ReservationAffinity{ConsumeReservationType: "ANY_RESERVATION"},
+			wantPending: "300",
+		},
+		"neither is a shared one": {
+			ctx: reservedCapacityContext(true), nodeClass: selecting, capacityType: karpv1.CapacityTypeReserved, reserved: &sharedAuto,
+			want:        &compute.ReservationAffinity{ConsumeReservationType: "ANY_RESERVATION"},
+			wantPending: "400",
+		},
 		"reserved targets the reservation by name": {
 			ctx: reservedCapacityContext(true), nodeClass: selecting, capacityType: karpv1.CapacityTypeReserved, reserved: &local,
 			want:      &compute.ReservationAffinity{ConsumeReservationType: "SPECIFIC_RESERVATION", Key: "compute.googleapis.com/reservation-name", Values: []string{"gpu-100"}},
@@ -199,6 +221,8 @@ func TestApplyReservationAffinity(t *testing.T) {
 			p.applyReservationAffinity(tt.ctx, instance, tt.nodeClass, tt.capacityType, tt.reserved)
 			require.Equal(t, tt.want, instance.ReservationAffinity)
 			require.Equal(t, tt.wantLabel, instance.Labels[reservation.InstanceLabelKey])
+			require.Equal(t, tt.wantPending, instance.Labels[reservation.PendingInstanceLabelKey])
+			require.NotContains(t, instance.Labels, reservation.InstanceProjectLabelKey)
 		})
 	}
 }
@@ -219,7 +243,10 @@ func TestResolveCapacityTypeReadsReservationBack(t *testing.T) {
 		"on-demand":                      {instance: &compute.Instance{}, wantType: karpv1.CapacityTypeOnDemand},
 		"on-demand opting out":           {instance: &compute.Instance{ReservationAffinity: &compute.ReservationAffinity{ConsumeReservationType: "NO_RESERVATION"}}, wantType: karpv1.CapacityTypeOnDemand},
 		"targeted by someone else":       {instance: &compute.Instance{ReservationAffinity: specific}, wantType: karpv1.CapacityTypeOnDemand},
-		"label without specific target":  {instance: &compute.Instance{Labels: label, ReservationAffinity: &compute.ReservationAffinity{ConsumeReservationType: "ANY_RESERVATION"}}, wantType: karpv1.CapacityTypeOnDemand},
+		"confirmed in any reservation":   {instance: &compute.Instance{Labels: label, ReservationAffinity: &compute.ReservationAffinity{ConsumeReservationType: "ANY_RESERVATION"}}, wantType: karpv1.CapacityTypeReserved, wantReservation: "100"},
+		"consumption not confirmed yet":  {instance: &compute.Instance{Labels: map[string]string{reservation.PendingInstanceLabelKey: "100"}, ReservationAffinity: &compute.ReservationAffinity{ConsumeReservationType: "ANY_RESERVATION"}}, wantType: karpv1.CapacityTypeOnDemand},
+		"default affinity of other VMs":  {instance: &compute.Instance{ReservationAffinity: &compute.ReservationAffinity{ConsumeReservationType: "ANY_RESERVATION"}}, wantType: karpv1.CapacityTypeOnDemand},
+		"label while opting out":         {instance: &compute.Instance{Labels: label, ReservationAffinity: &compute.ReservationAffinity{ConsumeReservationType: "NO_RESERVATION"}}, wantType: karpv1.CapacityTypeOnDemand},
 		"label without any affinity set": {instance: &compute.Instance{Labels: label}, wantType: karpv1.CapacityTypeOnDemand},
 	}
 	for name, tt := range tests {

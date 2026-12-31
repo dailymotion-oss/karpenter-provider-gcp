@@ -175,7 +175,7 @@ func nodeClassReadinessError(nodeClass *v1alpha1.GCENodeClass) error {
 func (c *CloudProvider) createOrAdoptInstance(ctx context.Context, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass, readinessErr error) (*instance.Instance, []*cloudprovider.InstanceType, error) {
 	if readinessErr != nil {
 		// Adopt cannot launch or depend on current image/offerings availability.
-		inst, err := c.instanceProvider.Adopt(ctx, nodeClaim)
+		inst, err := c.instanceProvider.Adopt(ctx, nodeClass, nodeClaim)
 		if err != nil {
 			return nil, nil, fmt.Errorf("adopting instance, %w", err)
 		}

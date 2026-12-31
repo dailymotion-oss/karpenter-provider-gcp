@@ -26,6 +26,29 @@ controller:
     nodeRepair: true
 ```
 
+### Reserved capacity (Beta)
+
+With `reservedCapacity` enabled, a GCENodeClass with `spec.reservationSelectorTerms` offers the `reserved` capacity type for every selected Compute Engine reservation that is `READY`, has room, and whose properties equal those of the VMs the node class launches: zone, machine type, accelerators (type and count, as bundled with the machine type), number of local SSDs and minimum CPU platform. `status.reservations` lists the selected reservations, including `specificReservationRequired`. Reserved nodes carry the `karpenter.k8s.gcp/reservation-id` label. Spot VMs never consume a reservation.
+
+How a reserved node is launched depends on the kind of reservation, because Compute Engine only lets a reservation created with `specificReservationRequired` be named by a VM:
+
+| Reservation | Launch | What decides that the node is reserved |
+|---|---|---|
+| Specifically targeted (`specificReservationRequired: true`) | `SPECIFIC_RESERVATION` affinity naming the reservation. | The launch: Compute Engine refuses it when the reservation is full or does not match. |
+| Automatically consumed (`specificReservationRequired: false`) | `ANY_RESERVATION` affinity, naming nothing. Compute Engine picks any matching reservation with room and silently creates an on-demand VM when there is none. | The read-back: after the launch Karpenter reads `resourceStatus.reservationConsumptionInfo.consumedReservation` from the VM. |
+
+For an automatically consumed reservation:
+
+- A VM that consumes a selected reservation becomes a reserved node of that reservation, which is not necessarily the one the launch was meant for when several selected reservations have the same properties.
+- A VM that consumes nothing, or a reservation the node class does not select, is deleted, and the node is launched with the other capacity types its NodePool allows (`code=RESERVATION_NOT_CONSUMED` in the controller log). The reservation is then left alone: for the stock-out backoff (`STOCKOUT_TTL`, 5 minutes by default) when the VM consumed nothing, since another VM may have taken the last slot, and for 30 minutes when it consumed a reservation the node class does not select. To avoid the latter, select every reservation with the same zone and properties, or none of them.
+- A VM is only taken to consume nothing when it reports no consumed reservation while it has been `RUNNING` and was created at least 2 minutes ago, or was created at least 10 minutes ago whatever its status. Before that nothing is decided: each launch attempt reads the VM for up to 30 seconds, then fails with `reservation of the instance is not settled` and is retried, and the retry reads the same VM again. A reserved launch into a full reservation therefore takes about 2 minutes to fall back.
+- Until the read-back, the VM carries the instance label `karpenter-k8s-gcp-reservation-pending`, is not reserved and is not registered as a node. Afterwards it carries `karpenter-k8s-gcp-reservation-id` and `karpenter-k8s-gcp-reservation-project`, from which a restarted controller reads the reservation back. The controller logs `instance consumes reservation` with the reservation and how long it took to be reported (`sinceInsertDone`, `sinceCreation`).
+- Any other VM of the project with the default reservation affinity and the same properties consumes the reservation too, including GKE node pool nodes and nodes of node classes without `reservationSelectorTerms`. Karpenter sees the slots they take at its next listing of the reservation.
+
+On-demand nodes of a node class with `reservationSelectorTerms` are launched with `NO_RESERVATION` whatever the kind of reservation, so `reserved` stays the only way a node of that class enters one.
+
+A launch refused with `can not be targeted as specificReservationRequired is not set` is a configuration error rather than a lack of capacity: it is logged as such (`code=RESERVATION_NOT_TARGETABLE`), the reservation is left alone for 30 minutes, and the node is launched with another capacity type.
+
 ### Terminate-first disruption (Alpha)
 
 `terminateFirstDrift` and `terminateFirstRepair` permit a static NodePool at its node limit to delete the affected node before refilling capacity. This can temporarily reduce available capacity. Dynamic NodePools require reserved-capacity support for terminate-first fallback; GCP does not yet implement it ([#239](https://github.com/karpenter-gcp/karpenter-provider-gcp/issues/239)). These gates do not bypass disruption budgets or provide a general on-demand/Spot quota workaround. `terminateFirstRepair` is ignored when NodeRepair is disabled or legacy repair is enabled.

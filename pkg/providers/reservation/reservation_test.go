@@ -369,6 +369,34 @@ func TestSelect(t *testing.T) {
 	require.Equal(t, "projects/owner/reservations/shared", AffinityValue(all[3].Reservation, "p"))
 }
 
+func TestParseResourceName(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		resource            string
+		project, zone, name string
+		ok                  bool
+	}{
+		"URL":             {resource: "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west4-c/reservations/gpu", project: "p", zone: "europe-west4-c", name: "gpu", ok: true},
+		"relative path":   {resource: "projects/p/zones/europe-west4-c/reservations/gpu", project: "p", zone: "europe-west4-c", name: "gpu", ok: true},
+		"domain project":  {resource: "projects/example.com:p/zones/z/reservations/gpu", project: "example.com:p", zone: "z", name: "gpu", ok: true},
+		"nothing":         {},
+		"bare name":       {resource: "gpu"},
+		"not zonal":       {resource: "projects/p/reservations/gpu", project: "p", name: "gpu"},
+		"truncated":       {resource: "projects/p/zones/z/reservations", project: "p", zone: "z"},
+		"another kind":    {resource: "projects/p/zones/z/instances/vm", project: "p", zone: "z"},
+		"trailing slash":  {resource: "projects/p/zones/z/reservations/", project: "p", zone: "z"},
+		"reservation sub": {resource: "projects/p/zones/z/reservations/gpu/reservationBlocks/b", project: "p", zone: "z", name: "gpu", ok: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			project, zone, reservationName, ok := ParseResourceName(tt.resource)
+			require.Equal(t, tt.ok, ok)
+			require.Equal(t, []string{tt.project, tt.zone, tt.name}, []string{project, zone, reservationName})
+		})
+	}
+}
+
 func TestEnabledFollowsTheFeatureGate(t *testing.T) {
 	t.Parallel()
 	require.False(t, Enabled(context.Background()), "a context without options has no gate")

@@ -140,6 +140,29 @@ func TestSharedReservationDeselectedBeforeRestartIsDrifted(t *testing.T) {
 	require.Equal(t, []string{"owner"}, listedProjects)
 }
 
+// A reserved node is identified by what was read back from its VM, whichever reservation
+// affinity it was launched with: one launched with ANY_RESERVATION into a selected
+// reservation is not drifted, and nothing is asked of Compute Engine to tell.
+func TestReservedNodeReadBackFromItsInstanceIsNotDrifted(t *testing.T) {
+	t.Parallel()
+	selecting := &v1alpha1.GCENodeClass{Status: v1alpha1.GCENodeClassStatus{Reservations: []v1alpha1.Reservation{{ID: "100"}}}}
+	reservations := &ownedReservations{byProject: map[string][]string{"p": {"100"}}}
+	cp := &CloudProvider{reservationProvider: reservations}
+	it := &karpcloudprovider.InstanceType{Name: "g2-standard-8", Overhead: &karpcloudprovider.InstanceTypeOverhead{}, Requirements: scheduling.NewRequirements()}
+
+	nodeClaim := cp.instanceToNodeClaim(&instance.Instance{Name: "vm", Type: it.Name, CapacityType: karpv1.CapacityTypeReserved, CapacityReservationID: "100", CapacityReservationProject: "p"}, it)
+	drifted, err := cp.isReservationDrifted(reservedCapacityContext(true), nodeClaim, selecting)
+	require.NoError(t, err)
+	require.Empty(t, drifted)
+	require.Empty(t, reservations.asked)
+
+	// An on-demand node of the same node class (NO_RESERVATION) is not looked at.
+	onDemand := cp.instanceToNodeClaim(&instance.Instance{Name: "vm", Type: it.Name, CapacityType: karpv1.CapacityTypeOnDemand}, it)
+	drifted, err = cp.isReservationDrifted(reservedCapacityContext(true), onDemand, selecting)
+	require.NoError(t, err)
+	require.Empty(t, drifted)
+}
+
 func TestInstanceToNodeClaimLabelsReservation(t *testing.T) {
 	t.Parallel()
 	// With a single reservation the instance type requirement is single-valued, so the label
